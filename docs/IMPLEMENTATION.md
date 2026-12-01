@@ -304,7 +304,9 @@ or Envoy-forwarded JWT in oidc mode):
   each section, so the bare hostname is a usable entry point. Human-authed like
   the rest of the UI (the counts describe stored secrets and live grants).
   `GET /ui` and `GET /ui/` redirect here.
-- `GET /ui/requests` — pending list. `GET /ui/requests/{id}` — approval page.
+- `GET /ui/requests` — pending list (default) and paginated past-request views
+  (`?state=past|approved|denied|expired&page=N`). `GET /ui/requests/{id}` —
+  approval page (or read-only detail for resolved/expired requests).
 - `POST /ui/requests/{id}/approve` — form fields: `csrf_token`, optional
   `secret_value` (when secret not stored), `store_secret` checkbox,
   optional `substitute_secret` (also only when the secret is not stored — see
