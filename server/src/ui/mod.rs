@@ -2515,12 +2515,13 @@ fn new_policy_href(
             ),
         );
     }
-    // The request's limits too: left blank, the rule would also match
-    // requests for longer-lived or unlimited-use grants than this one.
+    // Pre-fill the request's TTL as a starting grant cap, but leave `max_uses`
+    // blank: releasing tiers always enforce 1 use server-side, and capping a
+    // brokered auto-approve rule to 1 use does not limit total calls (a client
+    // can just mint another grant) — it only breaks multi-use `--max-uses`
+    // requests. Operators who want a per-grant use cap (e.g. for notify-only)
+    // can still set it explicitly on the form.
     q.append_pair("max_ttl", &constraints.ttl_seconds.to_string());
-    if let Some(n) = constraints.max_uses {
-        q.append_pair("max_uses", &n.to_string());
-    }
     format!("/ui/policies?{}#new-policy", q.finish())
 }
 
@@ -2767,11 +2768,13 @@ fn policy_form(
                 div .field-grid {
                     label {
                         "Max TTL seconds"
+                        span .sub { "Caps each auto-granted TTL; blank = no cap." }
                         input type="number" name="max_ttl_seconds" min="1" inputmode="numeric"
                             value=(v.max_ttl);
                     }
                     label {
                         "Max uses"
+                        span .sub { "Caps each auto-grant's uses; blank = unlimited (mainly for notify-only)." }
                         input type="number" name="max_uses" min="1" inputmode="numeric"
                             value=(v.max_uses);
                     }

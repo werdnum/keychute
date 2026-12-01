@@ -228,6 +228,9 @@ pub(crate) fn policy_inputs(
             if !r.methods.iter().all(|m| policy::is_valid_http_method(m)) {
                 return None;
             }
+            if r.max_ttl_seconds.is_some_and(|v| v <= 0) || r.max_uses.is_some_and(|v| v <= 0) {
+                return None;
+            }
             let path_prefixes = r
                 .path_prefixes
                 .iter()
@@ -261,12 +264,30 @@ pub(crate) fn policy_inputs(
             methods: r.methods.clone(),
             // Canonical form, as `prefix_matches` expects.
             path_prefixes,
-            max_ttl_seconds: r.max_ttl_seconds.map(|v| v.max(0) as u64),
-            max_uses: r.max_uses.map(|v| v.max(0) as u32),
+            max_ttl_seconds: r.max_ttl_seconds.map(|v| v as u64),
+            max_uses: r.max_uses.map(|v| v as u32),
             not_after: r.not_after,
         });
     }
     Ok((client_row, secret_row, out))
+}
+
+/// Cap a requested TTL at the winning policy's `max_ttl_seconds`.
+fn clamp_ttl(requested: u64, policy_cap: Option<u64>) -> u64 {
+    match policy_cap {
+        Some(cap) => requested.min(cap),
+        None => requested,
+    }
+}
+
+/// Cap a requested use budget (`None` = unlimited) at the winning policy's
+/// `max_uses` (`None` = unlimited).
+fn clamp_max_uses(requested: Option<u32>, policy_cap: Option<u32>) -> Option<u32> {
+    match (requested, policy_cap) {
+        (Some(r), Some(c)) => Some(r.min(c)),
+        (None, Some(c)) => Some(c),
+        (r, None) => r,
+    }
 }
 
 /// Human-friendly TTL for push messages ("1h", "90m", "45s").
@@ -445,10 +466,13 @@ pub async fn create(
                     "auto-approve decision without a stored secret"
                 )));
             };
-            let mut not_after = now + Duration::seconds(constraints.ttl_seconds as i64);
+            let granted_ttl_seconds =
+                clamp_ttl(constraints.ttl_seconds, evaluation.policy_max_ttl_seconds);
+            let mut not_after = now + Duration::seconds(granted_ttl_seconds as i64);
             if let Some(cap) = evaluation.policy_not_after {
                 not_after = not_after.min(cap);
             }
+            let granted_max_uses = clamp_max_uses(constraints.max_uses, evaluation.policy_max_uses);
             Some(db::GrantParams {
                 client_name: client.name().to_owned(),
                 secret_name: secret.name.clone(),
@@ -462,9 +486,7 @@ pub async fn create(
                 not_after,
                 // Validation rejects anything above i32::MAX; saturate anyway
                 // so a future change can never wrap this negative.
-                max_uses: constraints
-                    .max_uses
-                    .map(|u| i32::try_from(u).unwrap_or(i32::MAX)),
+                max_uses: granted_max_uses.map(|u| i32::try_from(u).unwrap_or(i32::MAX)),
                 passthrough: None,
             })
         }
@@ -968,6 +990,33 @@ mod tests {
             policy_inputs(&db_client(), None, &[], &requested(), &[bad], Utc::now()).unwrap_err(),
             ApiFailure::PolicyDenied(_)
         ));
+
+        // Same for non-positive caps written directly into Postgres.
+        let mut bad = db_policy_row();
+        bad.max_ttl_seconds = Some(0);
+        assert!(matches!(
+            policy_inputs(&db_client(), None, &[], &requested(), &[bad], Utc::now()).unwrap_err(),
+            ApiFailure::PolicyDenied(_)
+        ));
+        let mut bad = db_policy_row();
+        bad.max_uses = Some(-1);
+        assert!(matches!(
+            policy_inputs(&db_client(), None, &[], &requested(), &[bad], Utc::now()).unwrap_err(),
+            ApiFailure::PolicyDenied(_)
+        ));
+    }
+
+    #[test]
+    fn auto_grant_caps_clamp_ttl_and_max_uses() {
+        assert_eq!(clamp_ttl(1800, Some(300)), 300);
+        assert_eq!(clamp_ttl(120, Some(300)), 120);
+        assert_eq!(clamp_ttl(1800, None), 1800);
+
+        assert_eq!(clamp_max_uses(Some(10), Some(2)), Some(2));
+        assert_eq!(clamp_max_uses(Some(1), Some(2)), Some(1));
+        assert_eq!(clamp_max_uses(None, Some(2)), Some(2));
+        assert_eq!(clamp_max_uses(Some(10), None), Some(10));
+        assert_eq!(clamp_max_uses(None, None), None);
     }
 
     #[test]

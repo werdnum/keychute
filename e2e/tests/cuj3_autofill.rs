@@ -112,7 +112,8 @@ async fn autofill_off_policy_requests_fall_through_to_pending() {
     assert!(body.get("auto_approved").is_none(), "{body}");
     assert!(body.get("granted_secret_name").is_none(), "{body}");
 
-    // TTL above the policy's max_ttl → pending too.
+    // TTL above the policy's max_ttl (86400s) still auto-approves, with the
+    // minted grant's TTL clamped to the policy cap instead of escalating.
     let (status, body) = env
         .fa()
         .create_request(autofill_request(
@@ -125,7 +126,23 @@ async fn autofill_off_policy_requests_fall_through_to_pending() {
         .unwrap();
     assert_eq!(status, 201, "{body}");
     assert_eq!(
-        body["state"], "pending",
-        "over-TTL must not auto-approve: {body}"
+        body["state"], "approved",
+        "in-scope over-TTL should auto-approve with clamped TTL: {body}"
+    );
+    assert_eq!(body["auto_approved"], true, "{body}");
+    let grant_id = body["grant_id"].as_str().unwrap();
+    let info: serde_json::Value = env
+        .fa()
+        .get(&format!("/v1/grants/{grant_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let granted_ttl = info["constraints"]["ttl_seconds"].as_i64().unwrap();
+    assert!(
+        (86_340..=86_400).contains(&granted_ttl),
+        "granted ttl should be clamped to policy max_ttl_seconds (86400), got {granted_ttl}"
     );
 }
