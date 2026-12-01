@@ -143,12 +143,17 @@ pub enum Decision {
 }
 
 /// Result of policy evaluation: the decision plus the winning row's identity
-/// and expiry, so grants minted from it can be capped at policy expiry.
+/// and grant caps (expiry, max TTL, max uses), so grants minted from it are
+/// bounded by the policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evaluation {
     pub decision: Decision,
     /// Expiry of the policy row that produced the decision (grant cap).
     pub policy_not_after: Option<DateTime<Utc>>,
+    /// Per-grant TTL cap from the winning policy row, in seconds.
+    pub policy_max_ttl_seconds: Option<u64>,
+    /// Per-grant use-count cap from the winning policy row.
+    pub policy_max_uses: Option<u32>,
     /// Id of the policy row that produced the decision, when one did.
     pub policy_id: Option<Uuid>,
 }
@@ -160,6 +165,8 @@ impl Evaluation {
                 reason: reason.into(),
             },
             policy_not_after: None,
+            policy_max_ttl_seconds: None,
+            policy_max_uses: None,
             policy_id: None,
         }
     }
@@ -223,12 +230,17 @@ pub fn evaluate(
                     reason: format!("denied by policy {}", p.id),
                 },
                 policy_not_after: p.not_after,
+                policy_max_ttl_seconds: None,
+                policy_max_uses: None,
                 policy_id: Some(p.id),
             };
         }
     }
 
-    // Non-deny rows match only when the request is a SUBSET in every dimension.
+    // Non-deny rows match when the request's scope (origins, methods, path
+    // prefixes) is a SUBSET of the row's. Lifetime and use limits (`not_after`,
+    // `max_ttl_seconds`, `max_uses`) cap the minted grant rather than failing
+    // the match and escalating to human approval.
     let winner = applicable
         .iter()
         .filter(|p| p.outcome != Outcome::Deny && request_is_subset(p, &req.constraints))
@@ -274,12 +286,16 @@ pub fn evaluate(
             Evaluation {
                 decision,
                 policy_not_after: p.not_after,
+                policy_max_ttl_seconds: p.max_ttl_seconds,
+                policy_max_uses: p.max_uses,
                 policy_id: Some(p.id),
             }
         }
         None => Evaluation {
             decision: Decision::RequireApproval,
             policy_not_after: None,
+            policy_max_ttl_seconds: None,
+            policy_max_uses: None,
             policy_id: None,
         },
     }
@@ -347,13 +363,17 @@ fn scopes_overlap(p: &PolicyRow, req: &Constraints) -> bool {
     origins_overlap && methods_overlap && prefixes_overlap
 }
 
-/// Subset rule for non-deny rows: the requested constraints must fit within
-/// the row's in every dimension.
+/// Subset rule for non-deny rows: the requested scope (origins, methods, path
+/// prefixes) must fit within the row's in every dimension.
 ///
 /// An empty vector means "unconstrained" (the whole universe) on both sides,
 /// so an unconstrained *request* dimension only fits a row that is itself
 /// unconstrained in that dimension — a broad request can never match a narrow
 /// row (DESIGN §5: "ambiguity can never widen access").
+///
+/// Lifetime and use limits (`max_ttl_seconds`, `max_uses`) are NOT checked
+/// here: like `not_after`, they cap the minted grant rather than rejecting an
+/// otherwise in-scope request into human approval.
 fn request_is_subset(p: &PolicyRow, req: &Constraints) -> bool {
     // Origins.
     let origins_ok = if req.origins.is_empty() {
@@ -384,7 +404,7 @@ fn request_is_subset(p: &PolicyRow, req: &Constraints) -> bool {
     }
 
     // Path prefixes: every requested prefix covered by some row prefix.
-    let prefixes_ok = if req.path_prefixes.is_empty() {
+    if req.path_prefixes.is_empty() {
         p.path_prefixes.is_empty()
     } else {
         p.path_prefixes.is_empty()
@@ -393,40 +413,29 @@ fn request_is_subset(p: &PolicyRow, req: &Constraints) -> bool {
                     .iter()
                     .any(|pp| paths::prefix_matches(pp, rp))
             })
-    };
-    if !prefixes_ok {
-        return false;
     }
-
-    // TTL: row None = unlimited.
-    if let Some(max_ttl) = p.max_ttl_seconds {
-        if req.ttl_seconds > max_ttl {
-            return false;
-        }
-    }
-
-    // Uses: requested None = unlimited, which only fits a row with None.
-    match (req.max_uses, p.max_uses) {
-        (_, None) => {}
-        (None, Some(_)) => return false,
-        (Some(r), Some(m)) => {
-            if r > m {
-                return false;
-            }
-        }
-    }
-
-    true
 }
 
 /// Precedence: client-specific beats wildcard; exact secret beats tag beats
 /// wildcard; then higher priority int; then most restrictive outcome; then
-/// earlier `not_after` (a full tie must not mint a longer-lived grant just
-/// because of row order — `policy_not_after` caps the grant); finally the row
-/// id, so the order is total and evaluation is independent of input order
-/// (the DB only orders rows by the non-unique `created_at`).
-/// Higher key wins under `max_by_key`.
-fn precedence_key(p: &PolicyRow) -> (u8, u8, i32, u8, std::cmp::Reverse<DateTime<Utc>>, Uuid) {
+/// tighter caps (earlier `not_after`, shorter `max_ttl_seconds`, fewer
+/// `max_uses` — a full tie must not mint a broader grant just because of row
+/// order); finally the row id, so the order is total and evaluation is
+/// independent of input order (the DB only orders rows by the non-unique
+/// `created_at`). Higher key wins under `max_by_key`.
+#[allow(clippy::type_complexity)]
+fn precedence_key(
+    p: &PolicyRow,
+) -> (
+    u8,
+    u8,
+    i32,
+    u8,
+    std::cmp::Reverse<DateTime<Utc>>,
+    std::cmp::Reverse<u64>,
+    std::cmp::Reverse<u32>,
+    Uuid,
+) {
     let client_spec = u8::from(p.client_name.is_some());
     let secret_spec: u8 = if p.secret_name.is_some() {
         2
@@ -440,8 +449,10 @@ fn precedence_key(p: &PolicyRow) -> (u8, u8, i32, u8, std::cmp::Reverse<DateTime
         secret_spec,
         p.priority,
         p.outcome.restrictiveness(),
-        // No expiry sorts as latest: it is the least restrictive cap.
+        // Unbounded caps sort as largest: they are the least restrictive.
         std::cmp::Reverse(p.not_after.unwrap_or(DateTime::<Utc>::MAX_UTC)),
+        std::cmp::Reverse(p.max_ttl_seconds.unwrap_or(u64::MAX)),
+        std::cmp::Reverse(p.max_uses.unwrap_or(u32::MAX)),
         p.id,
     )
 }
@@ -895,33 +906,84 @@ mod tests {
     }
 
     #[test]
-    fn ttl_over_cap_falls_through() {
+    fn ttl_over_cap_still_matches_and_propagates_cap() {
         let mut p = row(Outcome::AutoApprove);
-        p.max_ttl_seconds = Some(600);
-        let e = eval(&client(), Some(&secret()), &[], &req_brokered(), &[p]);
-        assert_eq!(e.decision, Decision::RequireApproval);
+        p.max_ttl_seconds = Some(600); // request asks for 3600
+        let e = eval(
+            &client(),
+            Some(&secret()),
+            &[],
+            &req_brokered(),
+            &[p.clone()],
+        );
+        assert_eq!(e.decision, Decision::AutoApprove);
+        assert_eq!(e.policy_id, Some(p.id));
+        assert_eq!(e.policy_max_ttl_seconds, Some(600));
     }
 
     #[test]
-    fn uses_over_cap_falls_through() {
+    fn uses_over_cap_still_matches_and_propagates_cap() {
         let mut p = row(Outcome::AutoApprove);
         p.max_uses = Some(2); // request asks for 5
-        let e = eval(&client(), Some(&secret()), &[], &req_brokered(), &[p]);
-        assert_eq!(e.decision, Decision::RequireApproval);
+        let e = eval(
+            &client(),
+            Some(&secret()),
+            &[],
+            &req_brokered(),
+            &[p.clone()],
+        );
+        assert_eq!(e.decision, Decision::AutoApprove);
+        assert_eq!(e.policy_id, Some(p.id));
+        assert_eq!(e.policy_max_uses, Some(2));
     }
 
     #[test]
-    fn unlimited_uses_request_only_fits_unlimited_row() {
+    fn unlimited_uses_request_matches_capped_row_and_propagates_cap() {
         let mut p = row(Outcome::AutoApprove);
         p.max_uses = Some(100);
         let mut r = req_brokered();
         r.constraints.max_uses = None;
         let e = eval(&client(), Some(&secret()), &[], &r, &[p.clone()]);
-        assert_eq!(e.decision, Decision::RequireApproval);
+        assert_eq!(e.decision, Decision::AutoApprove);
+        assert_eq!(e.policy_max_uses, Some(100));
 
         p.max_uses = None;
         let e = eval(&client(), Some(&secret()), &[], &r, &[p]);
         assert_eq!(e.decision, Decision::AutoApprove);
+        assert_eq!(e.policy_max_uses, None);
+    }
+
+    #[test]
+    fn full_tie_prefers_tighter_ttl_and_uses_caps_regardless_of_order() {
+        let mut short_ttl = row(Outcome::AutoApprove);
+        short_ttl.max_ttl_seconds = Some(300);
+        let mut long_ttl = row(Outcome::AutoApprove);
+        long_ttl.max_ttl_seconds = Some(3600);
+        let unlimited_ttl = row(Outcome::AutoApprove);
+        for rows in [
+            vec![short_ttl.clone(), long_ttl.clone(), unlimited_ttl.clone()],
+            vec![unlimited_ttl.clone(), long_ttl.clone(), short_ttl.clone()],
+            vec![long_ttl.clone(), unlimited_ttl.clone(), short_ttl.clone()],
+        ] {
+            let e = eval(&client(), Some(&secret()), &[], &req_brokered(), &rows);
+            assert_eq!(e.policy_id, Some(short_ttl.id));
+            assert_eq!(e.policy_max_ttl_seconds, Some(300));
+        }
+
+        let mut few_uses = row(Outcome::AutoApprove);
+        few_uses.max_uses = Some(2);
+        let mut many_uses = row(Outcome::AutoApprove);
+        many_uses.max_uses = Some(20);
+        let unlimited_uses = row(Outcome::AutoApprove);
+        for rows in [
+            vec![few_uses.clone(), many_uses.clone(), unlimited_uses.clone()],
+            vec![unlimited_uses.clone(), many_uses.clone(), few_uses.clone()],
+            vec![many_uses.clone(), unlimited_uses.clone(), few_uses.clone()],
+        ] {
+            let e = eval(&client(), Some(&secret()), &[], &req_brokered(), &rows);
+            assert_eq!(e.policy_id, Some(few_uses.id));
+            assert_eq!(e.policy_max_uses, Some(2));
+        }
     }
 
     // ---------- evaluate: applicability filter ----------

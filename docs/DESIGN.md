@@ -479,11 +479,15 @@ the ciphertext-only design removes the main reason to isolate.
   explicit integer priority, and a residual tie resolves to the most restrictive
   matching outcome (`require-approval` over `notify-only` over `auto-approve`),
   so no pair of rows is incomparable and ambiguity can never widen access. A row
-  only yields its non-approval outcome when the requested constraints are a
-  **subset** of the row's across *every* dimension — origins (HTTPS target or
-  autofill frame origin) as well as methods, path prefix, TTL, and use limit; a
-  request broader than every matching row falls through to `require-approval` —
-  a narrowly pre-approved client cannot silently obtain a wider grant.
+  only yields its non-approval outcome when the requested scope is a **subset**
+  of the row's across *every* scope dimension — origins (HTTPS target or
+  autofill frame origin), methods, and path prefixes; a request whose scope is
+  broader than every matching row falls through to `require-approval` — a
+  narrowly pre-approved client cannot silently obtain a wider scope. Lifetime
+  and use limits (`not_after`, `max_ttl_seconds`, `max_uses`) act as **caps**
+  that clamp the minted grant rather than failing the match into human approval
+  (clients cannot inspect policies to guess the exact cap, and `GET
+  /v1/grants/{id}` reports the granted limits).
 - `access_requests` — client, secret, requested mechanism+tier+constraints,
   client-supplied context (freeform + structured), state
   (`pending`/`approved`/`denied`/`expired`), resolved_by, timestamps.

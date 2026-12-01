@@ -45,23 +45,25 @@ async fn request_page_links_a_prefilled_policy() {
     env.seed_secret("example-api-token", "tok-abc", "brokered", "bearer", "")
         .await
         .unwrap();
-    let (status, body) = env
-        .fa()
-        .create_request(brokered_request(
-            "prefill-idem",
-            "example-api-token",
-            "localhost",
-            env.upstream_port,
-            &["GET", "POST"],
-            &["/v1", "/v2"],
-            600,
-        ))
-        .await
-        .unwrap();
+    let mut req = brokered_request(
+        "prefill-idem",
+        "example-api-token",
+        "localhost",
+        env.upstream_port,
+        &["GET", "POST"],
+        &["/v1", "/v2"],
+        600,
+    );
+    req["constraints"]["max_uses"] = serde_json::json!(1);
+    let (status, body) = env.fa().create_request(req).await.unwrap();
     assert_eq!(status, 201, "{body}");
     let id = body["request_id"].as_str().unwrap().to_owned();
 
     let link = policy_link(&env.ui_get(&format!("/ui/requests/{id}")).await.unwrap());
+    assert!(
+        !link.contains("max_uses="),
+        "prefill link should leave max_uses blank: {link}"
+    );
     let page = env.ui_get(&link).await.unwrap();
     assert!(page.contains("Pre-filled from a request"), "{page}");
     assert!(
@@ -85,6 +87,10 @@ async fn request_page_links_a_prefilled_policy() {
     assert!(page.contains("/v1\n/v2</textarea>"), "{page}");
     assert!(
         page.contains(r#"name="max_ttl_seconds" min="1" inputmode="numeric" value="600""#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"name="max_uses" min="1" inputmode="numeric" value="""#),
         "{page}"
     );
 

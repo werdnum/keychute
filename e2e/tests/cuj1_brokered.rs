@@ -557,3 +557,105 @@ async fn grant_info_reports_operator_narrowed_limits_not_the_requested_ones() {
         "granted ttl should reflect the narrowed 60s, got {ttl}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brokered_auto_approve_clamps_ttl_and_max_uses_to_policy_caps() {
+    let env = TestEnv::spawn(SpawnOpts::default()).await.unwrap();
+    env.seed_secret("example-api-token", "tok-abc", "brokered", "bearer", "")
+        .await
+        .unwrap();
+    let origin = format!("localhost:{}", env.upstream_port);
+    env.create_policy(&[
+        ("client_name", "family-assistant"),
+        ("secret_name", "example-api-token"),
+        ("mechanism", "brokered"),
+        ("outcome", "auto-approve"),
+        ("origins", &origin),
+        ("methods", "GET"),
+        ("path_prefixes", "/v1"),
+        ("max_ttl_seconds", "300"),
+        ("max_uses", "2"),
+    ])
+    .await
+    .unwrap();
+
+    // Ask for 30m and 10 uses against a 5m / 2-use auto-approve policy.
+    let mut req = brokered_request(
+        "clamped-finite",
+        "example-api-token",
+        "localhost",
+        env.upstream_port,
+        &["GET"],
+        &["/v1"],
+        1800,
+    );
+    req["constraints"]["max_uses"] = serde_json::json!(10);
+    let (status, body) = env.fa().create_request(req).await.unwrap();
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["state"], "approved", "{body}");
+    assert_eq!(body["auto_approved"], true, "{body}");
+    let grant_id = body["grant_id"].as_str().unwrap().to_owned();
+
+    let info: serde_json::Value = env
+        .fa()
+        .get(&format!("/v1/grants/{grant_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["max_uses"], 2, "{info}");
+    assert_eq!(info["constraints"]["max_uses"], 2, "{info}");
+    let ttl = info["constraints"]["ttl_seconds"].as_i64().unwrap();
+    assert!(
+        (240..=300).contains(&ttl),
+        "granted ttl should be clamped to 300s, got {ttl}"
+    );
+
+    // Two uses succeed; the third hits grant-exhausted.
+    for _ in 0..2 {
+        let resp = env
+            .fa()
+            .get(&format!("/v1/grants/{grant_id}/proxy/v1/echo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let resp = env
+        .fa()
+        .get(&format!("/v1/grants/{grant_id}/proxy/v1/echo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 410);
+    let err: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "grant-exhausted");
+
+    // Unlimited uses (`max_uses` omitted) is also clamped to 2 instead of
+    // escalating to human approval.
+    let req_unbounded = brokered_request(
+        "clamped-unbounded",
+        "example-api-token",
+        "localhost",
+        env.upstream_port,
+        &["GET"],
+        &["/v1"],
+        1800,
+    );
+    let (status, body) = env.fa().create_request(req_unbounded).await.unwrap();
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["state"], "approved", "{body}");
+    let grant_id = body["grant_id"].as_str().unwrap();
+    let info: serde_json::Value = env
+        .fa()
+        .get(&format!("/v1/grants/{grant_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["max_uses"], 2, "{info}");
+}

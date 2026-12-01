@@ -495,13 +495,15 @@ pub fn evaluate(client: &ClientRow, secret: Option<&SecretRow>, secret_tags: &[S
 
 Order of checks: client enabled → mechanism allowed for client → tier ≤
 client.max_tier and (if secret exists) ≤ secret.max_tier (violation ⇒ Deny) →
-deny rows on **overlap** → non-deny rows: match only when requested constraints
-are a **subset** in every dimension (origins ⊆, methods ⊆, every requested
-prefix covered by some row prefix at segment boundary, ttl ≤ max_ttl, uses ≤
-max_uses); precedence: client-specific over wildcard, then exact-secret over
-tag over wildcard, then higher priority int, then most-restrictive outcome.
-No matching row ⇒ RequireApproval. Unknown secret: only RequireApproval or
-Deny (never auto-approve a secret that doesn't exist yet).
+deny rows on **overlap** → non-deny rows: match when requested scope is a
+**subset** in every scope dimension (origins ⊆, methods ⊆, every requested
+prefix covered by some row prefix at segment boundary); precedence:
+client-specific over wildcard, then exact-secret over tag over wildcard, then
+higher priority int, then most-restrictive outcome, then tighter caps
+(`not_after`, `max_ttl_seconds`, `max_uses`). `not_after`, `max_ttl_seconds`,
+and `max_uses` cap the minted grant rather than failing the match into human
+approval. No matching row ⇒ RequireApproval. Unknown secret: only
+RequireApproval or Deny (never auto-approve a secret that doesn't exist yet).
 
 Overlap rule for deny: scopes intersect if origin sets intersect (or either
 side unconstrained), method sets intersect (or unconstrained), and some
