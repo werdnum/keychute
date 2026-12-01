@@ -801,6 +801,55 @@ pre {
 .list-plain { list-style: none; margin: 0; padding: 0; }
 .list-plain li + li { margin-top: 0.15rem; }
 
+/* ---- filter tabs & pagination ---- */
+
+nav.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0 0 1.1rem;
+}
+
+nav.tabs a {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.35rem 0.85rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: 0.9rem;
+  font-weight: 550;
+  min-height: 2.25rem;
+}
+
+nav.tabs a:hover, nav.tabs a:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+nav.tabs a[aria-current="page"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin: 0 0 1.25rem;
+}
+
+.pager-links {
+  display: flex;
+  gap: 0.5rem;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   a, button, .btn, .stat { transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
 }
@@ -925,6 +974,15 @@ fn policy_outcome_badge(outcome: &str) -> Markup {
     html! { span class=(class) { (outcome) } }
 }
 
+fn request_state_badge(state: &str) -> Markup {
+    let class = match state {
+        "approved" => "badge badge-ok",
+        "denied" => "badge badge-danger",
+        _ => "badge badge-warn",
+    };
+    html! { span class=(class) { (state) } }
+}
+
 /// Page title plus optional one-line explanation, shared by every section.
 fn page_head(title: &str, lede: Markup) -> Markup {
     html! {
@@ -947,6 +1005,45 @@ fn age_label(created_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
         format!("{}m {}s", secs / 60, secs % 60)
     } else {
         format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Compact relative time for a past instant ("just now", "45s ago", "12m ago",
+/// "3h 15m ago", "5d 2h ago"). Unlike `duration_label` (which labels
+/// server-enforced limits and must stay exact to the second), a past timestamp
+/// only needs two units to scan cleanly — the exact UTC instant is shown
+/// alongside it.
+fn past_relative_label(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - at).num_seconds();
+    if secs <= 0 {
+        return "just now".to_owned();
+    }
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m ago")
+        } else {
+            format!("{m}m {s}s ago")
+        }
+    } else if secs < 86_400 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h ago")
+        } else {
+            format!("{h}h {m}m ago")
+        }
+    } else {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3600;
+        if h == 0 {
+            format!("{d}d ago")
+        } else {
+            format!("{d}d {h}h ago")
+        }
     }
 }
 
@@ -1259,54 +1356,261 @@ async fn overview_page(
 // ---------------------------------------------------------------------------
 // GET /ui/requests
 
+const PAST_REQUESTS_PAGE_SIZE: i64 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestsView {
+    Pending,
+    Past(db::ui_ext::PastRequestFilter),
+}
+
+impl RequestsView {
+    fn parse(raw: Option<&str>) -> UiResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("pending") => Ok(Self::Pending),
+            Some("past") => Ok(Self::Past(db::ui_ext::PastRequestFilter::All)),
+            Some("approved") => Ok(Self::Past(db::ui_ext::PastRequestFilter::Approved)),
+            Some("denied") => Ok(Self::Past(db::ui_ext::PastRequestFilter::Denied)),
+            Some("expired") => Ok(Self::Past(db::ui_ext::PastRequestFilter::Expired)),
+            Some(_) => Err(UiError::bad_request("unknown request state filter")),
+        }
+    }
+
+    fn query_param(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => None,
+            Self::Past(db::ui_ext::PastRequestFilter::All) => Some("past"),
+            Self::Past(db::ui_ext::PastRequestFilter::Approved) => Some("approved"),
+            Self::Past(db::ui_ext::PastRequestFilter::Denied) => Some("denied"),
+            Self::Past(db::ui_ext::PastRequestFilter::Expired) => Some("expired"),
+        }
+    }
+
+    fn href(self, page: u32) -> String {
+        match self.query_param() {
+            None => "/ui/requests".to_owned(),
+            Some(state) if page <= 1 => format!("/ui/requests?state={state}"),
+            Some(state) => format!("/ui/requests?state={state}&page={page}"),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RequestsQuery {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+fn parse_page(raw: Option<&str>) -> UiResult<u32> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(1),
+        Some(s) => s
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| UiError::bad_request("invalid page number")),
+    }
+}
+
+fn requests_tabs(active: RequestsView) -> Markup {
+    const TABS: [(RequestsView, &str); 5] = [
+        (RequestsView::Pending, "Pending"),
+        (
+            RequestsView::Past(db::ui_ext::PastRequestFilter::All),
+            "All past",
+        ),
+        (
+            RequestsView::Past(db::ui_ext::PastRequestFilter::Approved),
+            "Approved",
+        ),
+        (
+            RequestsView::Past(db::ui_ext::PastRequestFilter::Denied),
+            "Denied",
+        ),
+        (
+            RequestsView::Past(db::ui_ext::PastRequestFilter::Expired),
+            "Expired",
+        ),
+    ];
+    html! {
+        nav .tabs aria-label="Request state" {
+            @for (view, label) in TABS {
+                a href=(view.href(1)) aria-current=[(active == view).then_some("page")] {
+                    (label)
+                }
+            }
+        }
+    }
+}
+
 async fn requests_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<RequestsQuery>,
 ) -> UiResult<Html<String>> {
     operator(&state, &headers).await?;
+    let view = RequestsView::parse(query.state.as_deref())?;
+    let page = parse_page(query.page.as_deref())?;
     // Database clock: the approve/deny transitions enforce `expires_at` with
     // SQL now(), so filtering here on a skewed process clock would either
     // hide a still-approvable request ("No pending requests") or offer a form
     // whose submission is guaranteed to 409.
     let now = db::db_now(&state.db).await?;
-    let rows: Vec<AccessRequestRow> = db::list_pending(&state.db)
-        .await?
-        .into_iter()
-        .filter(|r| r.expires_at > now)
-        .collect();
-    Ok(html_page_at(
-        "Pending requests",
-        "/ui/requests",
-        html! {
-            div .page-head { h1 { "Pending requests" } }
-            @if rows.is_empty() { (empty_state("No pending requests.")) }
-            @else {
-                div .table-wrap .stack-wrap {
-                    table .stack {
-                        thead {
-                            tr {
-                                th { "Client" } th { "Secret" } th { "Mechanism" }
-                                th .numeric { "Age" } th { span .muted { "Action" } }
-                            }
-                        }
-                        tbody {
-                            @for r in &rows {
-                                tr {
-                                    td data-label="Client" { b { (r.client_name) } }
-                                    td data-label="Secret" { span .mono { (r.secret_name) } }
-                                    td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
-                                    td .numeric data-label="Age" { (age_label(r.created_at, now)) }
-                                    td .actions data-label="" {
-                                        a .btn .small href={ "/ui/requests/" (r.id) } { "Review" }
+    match view {
+        RequestsView::Pending => {
+            let rows: Vec<AccessRequestRow> = db::list_pending(&state.db)
+                .await?
+                .into_iter()
+                .filter(|r| r.expires_at > now)
+                .collect();
+            Ok(html_page_at(
+                "Pending requests",
+                "/ui/requests",
+                html! {
+                    div .page-head { h1 { "Pending requests" } }
+                    (requests_tabs(view))
+                    @if rows.is_empty() { (empty_state("No pending requests.")) }
+                    @else {
+                        div .table-wrap .stack-wrap {
+                            table .stack {
+                                thead {
+                                    tr {
+                                        th { "Client" } th { "Secret" } th { "Mechanism" }
+                                        th .numeric { "Age" } th { span .muted { "Action" } }
+                                    }
+                                }
+                                tbody {
+                                    @for r in &rows {
+                                        tr {
+                                            td data-label="Client" { b { (r.client_name) } }
+                                            td data-label="Secret" { span .mono { (r.secret_name) } }
+                                            td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
+                                            td .numeric data-label="Age" { (age_label(r.created_at, now)) }
+                                            td .actions data-label="" {
+                                                a .btn .small href={ "/ui/requests/" (r.id) } { "Review" }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                },
+            ))
+        }
+        RequestsView::Past(filter) => {
+            let offset = i64::from(page - 1) * PAST_REQUESTS_PAGE_SIZE;
+            let mut rows = db::ui_ext::list_past_requests(
+                &state.db,
+                filter,
+                PAST_REQUESTS_PAGE_SIZE + 1,
+                offset,
+            )
+            .await?;
+            let has_next = rows.len() as i64 > PAST_REQUESTS_PAGE_SIZE;
+            rows.truncate(PAST_REQUESTS_PAGE_SIZE as usize);
+            let has_prev = page > 1;
+            let (title, empty_msg) = match filter {
+                db::ui_ext::PastRequestFilter::All => ("Past requests", "No past requests yet."),
+                db::ui_ext::PastRequestFilter::Approved => {
+                    ("Approved requests", "No approved requests yet.")
                 }
-            }
-        },
-    ))
+                db::ui_ext::PastRequestFilter::Denied => {
+                    ("Denied requests", "No denied requests yet.")
+                }
+                db::ui_ext::PastRequestFilter::Expired => {
+                    ("Expired requests", "No expired requests yet.")
+                }
+            };
+            Ok(html_page_at(
+                title,
+                "/ui/requests",
+                html! {
+                    (page_head(title, html! {
+                        "Resolved and expired requests, newest first. Open any request to "
+                        "inspect its constraints and retained context."
+                    }))
+                    (requests_tabs(view))
+                    @if rows.is_empty() {
+                        @if page > 1 {
+                            (empty_state("No more past requests on this page."))
+                        } @else {
+                            (empty_state(empty_msg))
+                        }
+                    } @else {
+                        div .table-wrap .stack-wrap {
+                            table .stack {
+                                thead {
+                                    tr {
+                                        th { "Client" } th { "Secret" } th { "Mechanism" }
+                                        th { "Outcome" } th { "Resolved" }
+                                        th { span .muted { "Action" } }
+                                    }
+                                }
+                                tbody {
+                                    @for r in &rows {
+                                        @let released = r.released_secret_name
+                                            .as_deref()
+                                            .unwrap_or(&r.secret_name);
+                                        tr {
+                                            td data-label="Client" { b { (r.client_name) } }
+                                            td data-label="Secret" {
+                                                span .mono { (released) }
+                                                @if released != r.secret_name {
+                                                    span .sub {
+                                                        "requested " span .mono { (r.secret_name) }
+                                                    }
+                                                }
+                                            }
+                                            td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
+                                            td data-label="Outcome" {
+                                                (request_state_badge(&r.state))
+                                                @if let Some(by) = &r.resolved_by {
+                                                    span .sub {
+                                                        "by " (by)
+                                                        @if r.notify_only { " · notify-only" }
+                                                    }
+                                                }
+                                                @if let Some(reason) = r.deny_reason.as_deref()
+                                                    .filter(|s| !s.is_empty() && *s != "denied by operator")
+                                                {
+                                                    span .sub { (reason) }
+                                                }
+                                            }
+                                            td data-label="Resolved" {
+                                                span title=(r.resolved_at.format("%Y-%m-%d %H:%M:%S UTC")) {
+                                                    (past_relative_label(r.resolved_at, now))
+                                                }
+                                                span .sub { (r.resolved_at.format("%Y-%m-%d %H:%M UTC")) }
+                                            }
+                                            td .actions data-label="" {
+                                                a .btn .small href={ "/ui/requests/" (r.id) } { "View" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    @if has_prev || has_next {
+                        nav .pager aria-label="Pagination" {
+                            span .muted { "Page " (page) }
+                            div .pager-links {
+                                @if has_prev {
+                                    a .btn .small href=(view.href(page - 1)) { "← Newer" }
+                                }
+                                @if has_next {
+                                    a .btn .small href=(view.href(page + 1)) { "Older →" }
+                                }
+                            }
+                        }
+                    }
+                },
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,11 +1710,6 @@ async fn render_request_detail(
                 }
             }
         };
-        let badge_class = match label {
-            "approved" => "badge badge-ok",
-            "denied" => "badge badge-danger",
-            _ => "badge badge-warn",
-        };
         return Ok(html_page_at(
             "Request resolved",
             "/ui/requests",
@@ -1418,18 +1717,27 @@ async fn render_request_detail(
                 div .page-head {
                     h1 { "Request from " (row.client_name) }
                     p .lede {
-                        span class=(badge_class) { (label) }
+                        (request_state_badge(label))
                         " — this request can no longer be acted on."
                     }
                 }
                 div .card {
                     table .kv {
-                        tr { th { "Age" } td { "Created " (age_label(row.created_at, now)) " ago" } }
+                        tr {
+                            th { "Created" }
+                            td {
+                                (past_relative_label(row.created_at, now))
+                                " "
+                                span .muted { "(" (row.created_at.format("%Y-%m-%d %H:%M:%S UTC")) ")" }
+                            }
+                        }
                         @if let Some(by) = &row.resolved_by {
                             tr { th { "Resolved by" } td { (by) } }
                         }
                         @if let Some(at) = row.resolved_at {
                             tr { th { "Resolved at" } td { (at.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                        } @else if label == "expired" {
+                            tr { th { "Expired at" } td { (row.expires_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
                         }
                         @if let Some(reason) = &row.deny_reason {
                             tr { th { "Deny reason" } td { (reason) } }
@@ -1443,7 +1751,7 @@ async fn render_request_detail(
                         "Create a policy for requests like this"
                     }
                 }
-                p { a .btn-link href="/ui/requests" { "← Back to pending requests" } }
+                p { a .btn-link href="/ui/requests?state=past" { "← Back to past requests" } }
             },
         ));
     }
@@ -5034,5 +5342,87 @@ mod tests {
         assert!(parse_methods_field("GET(x)").is_err());
         assert!(parse_methods_field("\"GET\"").is_err());
         assert!(parse_methods_field("GET/1").is_err());
+    }
+
+    #[test]
+    fn requests_view_and_page_parsing() {
+        use db::ui_ext::PastRequestFilter;
+
+        assert_eq!(RequestsView::parse(None).unwrap(), RequestsView::Pending);
+        assert_eq!(
+            RequestsView::parse(Some("")).unwrap(),
+            RequestsView::Pending
+        );
+        assert_eq!(
+            RequestsView::parse(Some("pending")).unwrap(),
+            RequestsView::Pending
+        );
+        assert_eq!(
+            RequestsView::parse(Some("past")).unwrap(),
+            RequestsView::Past(PastRequestFilter::All)
+        );
+        assert_eq!(
+            RequestsView::parse(Some("approved")).unwrap(),
+            RequestsView::Past(PastRequestFilter::Approved)
+        );
+        assert_eq!(
+            RequestsView::parse(Some("denied")).unwrap(),
+            RequestsView::Past(PastRequestFilter::Denied)
+        );
+        assert_eq!(
+            RequestsView::parse(Some("expired")).unwrap(),
+            RequestsView::Past(PastRequestFilter::Expired)
+        );
+        assert!(RequestsView::parse(Some("bogus")).is_err());
+
+        assert_eq!(RequestsView::Pending.href(1), "/ui/requests");
+        assert_eq!(
+            RequestsView::Past(PastRequestFilter::All).href(1),
+            "/ui/requests?state=past"
+        );
+        assert_eq!(
+            RequestsView::Past(PastRequestFilter::Denied).href(3),
+            "/ui/requests?state=denied&page=3"
+        );
+
+        assert_eq!(parse_page(None).unwrap(), 1);
+        assert_eq!(parse_page(Some(" ")).unwrap(), 1);
+        assert_eq!(parse_page(Some("1")).unwrap(), 1);
+        assert_eq!(parse_page(Some("7")).unwrap(), 7);
+        assert!(parse_page(Some("0")).is_err());
+        assert!(parse_page(Some("-1")).is_err());
+        assert!(parse_page(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn past_relative_label_formats_ranges() {
+        let now = Utc::now();
+        assert_eq!(past_relative_label(now, now), "just now");
+        assert_eq!(
+            past_relative_label(now + Duration::seconds(2), now),
+            "just now"
+        );
+        assert_eq!(
+            past_relative_label(now - Duration::seconds(45), now),
+            "45s ago"
+        );
+        assert_eq!(
+            past_relative_label(now - Duration::seconds(120), now),
+            "2m ago"
+        );
+        assert_eq!(
+            past_relative_label(now - Duration::seconds(125), now),
+            "2m 5s ago"
+        );
+        assert_eq!(past_relative_label(now - Duration::hours(3), now), "3h ago");
+        assert_eq!(
+            past_relative_label(now - Duration::minutes(195), now),
+            "3h 15m ago"
+        );
+        assert_eq!(past_relative_label(now - Duration::days(2), now), "2d ago");
+        assert_eq!(
+            past_relative_label(now - Duration::hours(51), now),
+            "2d 3h ago"
+        );
     }
 }

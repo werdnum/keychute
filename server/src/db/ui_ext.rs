@@ -648,6 +648,89 @@ pub async fn count_active_grants(db: &PgPool, replay_window_seconds: i64) -> any
         .await?)
 }
 
+/// Filter for the past-requests view on `/ui/requests`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastRequestFilter {
+    /// Every request that is no longer pending (`approved`, `denied`, `expired`,
+    /// or `pending` past `expires_at`).
+    All,
+    Approved,
+    Denied,
+    Expired,
+}
+
+/// Summary of a non-pending access request for the `/ui/requests` history list.
+///
+/// Projected columns instead of [`AccessRequestRow`] for the same reason
+/// [`crate::db::count_pending`] avoids listing: `access_requests` carries
+/// encrypted client context blobs (`context_ciphertext`, etc.), which a list
+/// view has no business transferring or allocating.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PastRequestRow {
+    pub id: Uuid,
+    pub client_name: String,
+    /// The secret name the client asked for.
+    pub secret_name: String,
+    /// The secret name actually released on the grant, when approved. Differs
+    /// from `secret_name` when the operator substituted a different stored
+    /// secret at approval time.
+    pub released_secret_name: Option<String>,
+    pub mechanism: String,
+    /// Effective terminal state (`approved`, `denied`, or `expired`). A row
+    /// whose stored `state` is still `'pending'` because the sweeper has not
+    /// caught up yet, but whose `expires_at <= now()`, is surfaced as
+    /// `'expired'` — matching `count_pending`, `/ui/requests`, and the detail
+    /// page.
+    pub state: String,
+    pub resolved_by: Option<String>,
+    pub deny_reason: Option<String>,
+    /// Effective resolution instant: `resolved_at` when set, otherwise
+    /// `expires_at` (for unswept expired rows).
+    pub resolved_at: DateTime<Utc>,
+    pub notify_only: bool,
+}
+
+/// Non-pending access requests, newest resolution first, paginated.
+///
+/// The partition against pending requests (`state <> 'pending' OR expires_at <=
+/// now()`) uses the database clock, matching [`crate::db::count_pending`], the
+/// pending list on `/ui/requests`, and the approve/deny transitions so every
+/// request appears in either Pending or Past — never both, never neither.
+pub async fn list_past_requests(
+    db: &PgPool,
+    filter: PastRequestFilter,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<PastRequestRow>> {
+    let predicate = match filter {
+        PastRequestFilter::All => "r.state <> 'pending' OR r.expires_at <= now()",
+        PastRequestFilter::Approved => "r.state = 'approved'",
+        PastRequestFilter::Denied => "r.state = 'denied'",
+        PastRequestFilter::Expired => {
+            "r.state = 'expired' OR (r.state = 'pending' AND r.expires_at <= now())"
+        }
+    };
+    let sql = format!(
+        "SELECT r.id, r.client_name, r.secret_name, \
+                g.secret_name AS released_secret_name, \
+                r.mechanism, \
+                CASE WHEN r.state = 'pending' THEN 'expired' ELSE r.state END AS state, \
+                r.resolved_by, r.deny_reason, \
+                COALESCE(r.resolved_at, r.expires_at) AS resolved_at, \
+                r.notify_only \
+         FROM access_requests r \
+         LEFT JOIN grants g ON g.request_id = r.id \
+         WHERE {predicate} \
+         ORDER BY COALESCE(r.resolved_at, r.expires_at) DESC, r.created_at DESC, r.id DESC \
+         LIMIT $1 OFFSET $2"
+    );
+    Ok(sqlx::query_as::<_, PastRequestRow>(&sql)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db)
+        .await?)
+}
+
 /// Push dedup (addendum #10): true when another pending request with the same
 /// dedup key (client + secret + mechanism + normalized-constraints jsonb) had
 /// a push ACTUALLY SENT after `since`.
@@ -1619,6 +1702,132 @@ mod tests {
         })
         .await?;
         assert!(rotated.is_none());
+
+        t.teardown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_past_requests_filters_orders_and_paginates() -> anyhow::Result<()> {
+        let Some(t) = setup().await? else {
+            return Ok(());
+        };
+        let db = &t.pool;
+        let ephemeral = EphemeralKek::generate();
+        let future = Utc::now() + Duration::seconds(600);
+
+        // Live pending: must NEVER appear in any past-request query.
+        let pending = insert_pending(db, "live-secret", "p-live", future).await?;
+
+        // Swept expired (oldest resolution).
+        let swept = insert_pending(
+            db,
+            "swept-secret",
+            "p-swept",
+            Utc::now() - Duration::seconds(120),
+        )
+        .await?;
+        assert_eq!(crate::db::expire_stale(db).await?, 1);
+        sqlx::query(
+            "UPDATE access_requests SET resolved_at = now() - interval '30 minutes' WHERE id = $1",
+        )
+        .bind(swept.id)
+        .execute(db)
+        .await?;
+
+        // Unswept expired: state is still 'pending' in DB, expires_at <= now().
+        let unswept = insert_pending(
+            db,
+            "unswept-secret",
+            "p-unswept",
+            Utc::now() - Duration::minutes(20),
+        )
+        .await?;
+
+        // Denied.
+        let denied = insert_pending(db, "denied-secret", "p-denied", future).await?;
+        assert!(crate::db::resolve_deny(db, denied.id, "andrew", "nope").await?);
+        sqlx::query(
+            "UPDATE access_requests SET resolved_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(denied.id)
+        .execute(db)
+        .await?;
+
+        // Approved with substitution (requested "guessed-name", released "actual-secret").
+        let approved = insert_pending(db, "guessed-name", "p-approved", future).await?;
+        let g = Uuid::new_v4();
+        let pt = PassthroughPayload::seal(&ephemeral, g, &SecretBox::new(b"val".as_slice().into()))
+            .unwrap();
+        let mut gp = grant_params(None, Some(pt));
+        gp.secret_name = "actual-secret".into();
+        assert_eq!(
+            approve_request(db, approved.id, "andrew", g, &gp, None).await?,
+            ApproveOutcome::Approved(g)
+        );
+        sqlx::query(
+            "UPDATE access_requests SET resolved_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(approved.id)
+        .execute(db)
+        .await?;
+
+        // All past: newest first, excluding live pending.
+        let all = list_past_requests(db, PastRequestFilter::All, 50, 0).await?;
+        let all_ids: Vec<Uuid> = all.iter().map(|r| r.id).collect();
+        assert_eq!(all_ids, vec![approved.id, denied.id, unswept.id, swept.id]);
+        assert!(!all_ids.contains(&pending.id));
+
+        // Approved carries both requested and substituted secret names.
+        assert_eq!(all[0].state, "approved");
+        assert_eq!(all[0].secret_name, "guessed-name");
+        assert_eq!(
+            all[0].released_secret_name.as_deref(),
+            Some("actual-secret")
+        );
+        assert_eq!(all[0].resolved_by.as_deref(), Some("andrew"));
+
+        // Denied carries deny_reason and no grant.
+        assert_eq!(all[1].state, "denied");
+        assert_eq!(all[1].deny_reason.as_deref(), Some("nope"));
+        assert!(all[1].released_secret_name.is_none());
+
+        // Unswept pending past expires_at is surfaced as 'expired' with
+        // resolved_at = expires_at.
+        assert_eq!(all[2].state, "expired");
+        assert_eq!(all[2].resolved_at, unswept.expires_at);
+        assert!(all[2].resolved_by.is_none());
+
+        // Per-state filters.
+        let only_approved = list_past_requests(db, PastRequestFilter::Approved, 50, 0).await?;
+        assert_eq!(
+            only_approved.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![approved.id]
+        );
+        let only_denied = list_past_requests(db, PastRequestFilter::Denied, 50, 0).await?;
+        assert_eq!(
+            only_denied.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![denied.id]
+        );
+        let only_expired = list_past_requests(db, PastRequestFilter::Expired, 50, 0).await?;
+        assert_eq!(
+            only_expired.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![unswept.id, swept.id]
+        );
+
+        // Pagination via limit + offset.
+        let page1 = list_past_requests(db, PastRequestFilter::All, 2, 0).await?;
+        let page2 = list_past_requests(db, PastRequestFilter::All, 2, 2).await?;
+        let page3 = list_past_requests(db, PastRequestFilter::All, 2, 4).await?;
+        assert_eq!(
+            page1.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![approved.id, denied.id]
+        );
+        assert_eq!(
+            page2.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![unswept.id, swept.id]
+        );
+        assert!(page3.is_empty());
 
         t.teardown().await;
         Ok(())
