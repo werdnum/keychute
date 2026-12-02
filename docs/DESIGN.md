@@ -157,21 +157,18 @@ so the agent can choose the weaker one by default.
      secret exactly like one that does not exist: no auto-approve, no
      notify-only, every release needs a decision. Without this, depositing
      under a name a standing policy selects — by name OR by the wildcard row —
-     would let a client hand itself bytes nobody reviewed and have them
+     would let a client hand itself bytes nobody accepted and have them
      released with no human in the loop — including to a DIFFERENT client, since
      a policy row may name no client at all: without the clamp, one agent could
      deposit bytes for another to collect, through a path with no human on it.
-     To lift the clamp the operator opens the deposit and confirms for that
-     specific version. The page leads with what a human can actually judge —
-     which client deposited it, the injection template (for basic auth, an
-     account identity the client chose), and which standing policies would start
-     releasing it without asking — because a credential's BYTES are not
-     judgeable by eye. The plaintext is there on request, and revealing it is
-     audited.
+     There is no separate review ceremony; the clamp lifts automatically (with a
+     `secret-vetted` audit row) as soon as an operator approves a release of the
+     secret, names it in an `auto-approve` or `notify-only` standing policy,
+     adds tags to it, or rotates in their own value.
 3. The operator gets an FYI push ("k8s-agent stored a new secret …") and an audit
    row (`secret-created`, actor `client:k8s-agent`). Getting the secret back out
-   is the ordinary CUJ 2 flow, approval and all — and the approval page says the
-   value was deposited by a client and not yet reviewed, because who chose those
+   is the ordinary CUJ 2 flow, approval and all — and the approval and policy
+   forms show which client deposited an unvetted secret, because who chose those
    bytes is part of the decision.
 
 This is the second ingestion path alongside approval-time entry (CUJ 2 step 3);

@@ -612,29 +612,13 @@ async fn create_secret_from_client_never_replaces_an_existing_secret() -> anyhow
     use secrecy::ExposeSecret;
     assert_eq!(opened.expose_secret(), b"v1");
 
-    // A deposit lands unvetted: until an operator looks at it, the policy
+    // A deposit lands unvetted: until an operator acts on it, the policy
     // engine treats it like a secret that does not exist.
     assert!(!row.operator_vetted, "a client deposit starts unvetted");
-    // Marking it reviewed is idempotent and audited once.
-    // The wrong version is refused: "reviewed" is bound to the bytes shown.
-    assert!(
-        !crate::db::mark_secret_vetted(&t.pool, row.id, 2, "andrew").await?,
-        "vetting must name the version that was actually displayed"
-    );
-    assert!(crate::db::mark_secret_vetted(&t.pool, row.id, 1, "andrew").await?);
-    assert!(
-        !crate::db::mark_secret_vetted(&t.pool, row.id, 1, "andrew").await?,
-        "a second review is a no-op, not a second audit row"
-    );
-    let row = get_secret_by_name(&t.pool, "minted").await?.unwrap();
-    assert!(row.operator_vetted);
-    let vetted_rows: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE kind = $1 AND secret_name = 'minted'",
-    )
-    .bind(audit::kinds::SECRET_VETTED)
-    .fetch_one(&t.pool)
-    .await?;
-    assert_eq!(vetted_rows, 1);
+    let origin = crate::db::client_deposit_origin(&t.pool, "minted").await?;
+    assert_eq!(origin.map(|(c, _)| c).as_deref(), Some("k8s-agent"));
+    let origins = crate::db::client_deposit_origins(&t.pool, &["minted".to_owned()]).await?;
+    assert_eq!(origins.get("minted").map(String::as_str), Some("k8s-agent"));
 
     // The rate cap is decided inside the same transaction as the write, on
     // the audit rows the deposits themselves left: one deposit has landed, so

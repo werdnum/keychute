@@ -13,6 +13,55 @@ use crate::db::policies::NewPolicy;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// If an operator explicitly writes or updates an unattended standing policy
+/// (`auto-approve` or `notify-only`) naming a specific stored secret, lift any
+/// unvetted deposit clamp on that secret in the same transaction.
+///
+/// Wildcard policies (`secret_name: None`), tag-scoped policies, and `deny` or
+/// `require-approval` policies do NOT vet: a client cannot hijack a wildcard or
+/// dangling rule, and writing a `deny` rule must never unlock a wildcard allow.
+/// Pre-creating a policy before a secret exists updates zero rows, so a future
+/// deposit under that name still lands unvetted.
+async fn vet_named_secret_for_policy(
+    tx: &mut sqlx::PgConnection,
+    policy_id: Uuid,
+    p: &NewPolicy,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    let Some(secret_name) = p.secret_name.as_deref() else {
+        return Ok(());
+    };
+    if !matches!(p.outcome.as_str(), "auto-approve" | "notify-only") {
+        return Ok(());
+    }
+    let vetted_version: Option<i32> = sqlx::query_scalar(
+        "UPDATE secrets SET operator_vetted = true, updated_at = now() \
+         WHERE name = $1 AND NOT operator_vetted \
+         RETURNING current_version",
+    )
+    .bind(secret_name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(version) = vetted_version {
+        insert_audit(
+            &mut *tx,
+            &AuditEvent {
+                kind: kinds::SECRET_VETTED,
+                secret_name: Some(secret_name.to_owned()),
+                actor: Some(actor.to_owned()),
+                detail: Some(serde_json::json!({
+                    "version": version,
+                    "via": "policy",
+                    "policy_id": policy_id,
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Insert a policy and its `policy-created` audit row in one transaction.
 /// Returns the new policy id.
 pub async fn insert_policy_audited(
@@ -60,6 +109,8 @@ pub async fn insert_policy_audited(
         },
     )
     .await?;
+
+    vet_named_secret_for_policy(&mut tx, id, p, actor).await?;
 
     tx.commit().await?;
     Ok(id)
@@ -171,6 +222,8 @@ pub async fn update_policy_audited(
         },
     )
     .await?;
+
+    vet_named_secret_for_policy(&mut tx, id, p, actor).await?;
 
     tx.commit().await?;
     Ok(UpdatePolicyOutcome::Updated)

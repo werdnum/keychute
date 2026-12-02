@@ -175,9 +175,10 @@ pub async fn create_secret_from_client(
     }
     super::take_kek_shared_lock(&mut tx).await?;
     let inserted = sqlx::query(
-        // `operator_vetted = false`: nobody has looked at these bytes. Until
-        // someone does, the policy engine treats this row like an absent one
-        // for auto-approve/notify-only purposes (migration 0007).
+        // `operator_vetted = false`: no operator has accepted this deposit yet.
+        // Until one approves a release, names it in an unattended policy, adds
+        // tags, or rotates it, the policy engine clamps auto-approve/notify-only
+        // to require-approval (migration 0007).
         "INSERT INTO secrets \
          (id, name, description, max_tier, injection_kind, injection_header, \
           injection_username, current_version, operator_vetted) \
@@ -287,58 +288,9 @@ pub async fn count_secrets(db: &PgPool) -> anyhow::Result<i64> {
         .await?)
 }
 
-/// Record that an operator has reviewed a client-deposited secret, lifting the
-/// policy engine's "never auto-approve an unvetted secret" clamp.
-///
-/// `reviewed_version` is the version whose plaintext the operator was actually
-/// shown: the update only lands if that is still `current_version`. Without
-/// that binding "reviewed" would mean "clicked a button" — a rotation landing
-/// between the reveal and the confirmation would vet bytes nobody saw. Returns
-/// false when the row is already vetted, absent, or has moved on.
-pub async fn mark_secret_vetted(
-    db: &PgPool,
-    secret_id: Uuid,
-    reviewed_version: i32,
-    actor: &str,
-) -> anyhow::Result<bool> {
-    let mut tx = db.begin().await?;
-    let updated = sqlx::query(
-        "UPDATE secrets SET operator_vetted = true, updated_at = now() \
-         WHERE id = $1 AND NOT operator_vetted AND current_version = $2",
-    )
-    .bind(secret_id)
-    .bind(reviewed_version)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if updated == 0 {
-        tx.rollback().await?;
-        return Ok(false);
-    }
-    let name: String = sqlx::query_scalar("SELECT name FROM secrets WHERE id = $1")
-        .bind(secret_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    crate::audit::insert_audit(
-        &mut *tx,
-        &crate::audit::AuditEvent {
-            kind: crate::audit::kinds::SECRET_VETTED,
-            secret_name: Some(name),
-            actor: Some(actor.to_owned()),
-            // Which bytes the operator signed off on.
-            detail: Some(serde_json::json!({"version": reviewed_version})),
-            ..Default::default()
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
-/// Which client deposited this secret, and when, from the audit log — the
-/// deposit's own append-only record (`secret-created` with a client_name;
-/// operator-created rows have none). Powers the review page's "who put this
-/// here", which is the part of a deposit an operator can actually judge.
+/// Most recent client that deposited this secret, and when, from the audit
+/// log (`secret-created` with a `client_name`; operator-created rows have
+/// none). Used for provenance notes on the approval and edit forms.
 pub async fn client_deposit_origin(
     db: &PgPool,
     secret_name: &str,
@@ -346,22 +298,35 @@ pub async fn client_deposit_origin(
     Ok(sqlx::query_as::<_, (String, DateTime<Utc>)>(
         "SELECT client_name, at FROM audit_log \
          WHERE kind = 'secret-created' AND secret_name = $1 AND client_name IS NOT NULL \
-         ORDER BY id LIMIT 1",
+         ORDER BY id DESC LIMIT 1",
     )
     .bind(secret_name)
     .fetch_optional(db)
     .await?)
 }
 
-/// Names of secrets no operator has reviewed yet. Small by construction (a
-/// deposit is rate-capped and reviewing clears the flag), so the policy page
-/// can warn about them without pagination.
-pub async fn list_unvetted_secret_names(db: &PgPool) -> anyhow::Result<Vec<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT name FROM secrets WHERE NOT operator_vetted ORDER BY name")
-            .fetch_all(db)
-            .await?,
+/// Most recent depositing client for each named secret, from the audit log.
+/// Powers provenance labels on the policy and substitute pickers without N+1
+/// queries.
+pub async fn client_deposit_origins(
+    db: &PgPool,
+    secret_names: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    if secret_names.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (secret_name) secret_name, client_name \
+         FROM audit_log \
+         WHERE kind = 'secret-created' \
+           AND client_name IS NOT NULL \
+           AND secret_name = ANY($1) \
+         ORDER BY secret_name, id DESC",
     )
+    .bind(secret_names)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Every tag currently on some secret: the values a tag-scoped policy can

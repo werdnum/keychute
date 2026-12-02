@@ -28,11 +28,10 @@ pub mod kinds {
     /// survives the credential it names — the audit log is how an incident
     /// responder learns the secret ever existed.
     pub const SECRET_DELETED: &str = "secret-deleted";
-    /// An operator reviewed a client-deposited secret (migration 0007).
+    /// An operator implicitly vetted a client-deposited secret by approving a
+    /// release, naming it in an auto-approve/notify-only policy, or adding tags
+    /// (migration 0007).
     pub const SECRET_VETTED: &str = "secret-vetted";
-    /// An operator displayed a stored secret's plaintext in the UI, to review
-    /// a client deposit before vetting it.
-    pub const SECRET_REVEALED: &str = "secret-revealed";
     pub const POLICY_CREATED: &str = "policy-created";
     pub const POLICY_DELETED: &str = "policy-deleted";
     /// An operator edited a policy row in place (outcome, scope, limits…).
