@@ -254,7 +254,9 @@ Client authn: `Authorization: Bearer <api-token>` or
   the deposit's own transaction, behind a per-client advisory lock, so
   concurrent deposits cannot each observe the same pre-deposit count.
   A deposit lands with `operator_vetted = false`, so it can never satisfy a
-  standing auto-approve/notify-only row until a human reviews it. Bounds:
+  standing auto-approve/notify-only row until an operator approves a release of
+  it, names it in an auto-approve/notify-only policy, adds tags to it, or
+  rotates in their own value. Bounds:
   name ≤ 128 bytes of
   `[A-Za-z0-9._-]` (not leading `.`), description ≤ 1 KiB, decoded value ≤
   64 KiB. Writes `secret-created` with `client_name` set and actor
@@ -324,29 +326,25 @@ or Envoy-forwarded JWT in oidc mode):
   name, value, max_tier, injection template), `GET /ui/secrets`,
   `GET /ui/secrets/{id}/edit` + `POST /ui/secrets/{id}` (settings: description,
   max_tier, injection template, tags, enabled — not the name, which grants and
-  policies refer to; audits `secret-updated`; leaves `operator_vetted` alone,
-  and takes effect for live grants through access-time revalidation),
+  policies refer to; audits `secret-updated`; adding tags to an unvetted client
+  deposit lifts `operator_vetted` and audits `secret-vetted`, while editing
+  other settings without adding tags leaves it unvetted; changes take effect for
+  live grants through access-time revalidation),
   `POST /ui/secrets/{id}/rotate` (rotate by id from the edit page: a secret
-  deleted meanwhile is refused rather than re-created),
-  `POST /ui/secrets/{id}/review` (the decision page for a client deposit:
-  depositing client, injection template, tier, and which standing policies would
-  begin releasing it with no human once vetted — with the plaintext shown only
-  on an explicit `reveal=1`, which is what audits `secret-revealed`) and
-  `POST /ui/secrets/{id}/reviewed` (lift the unvetted clamp; audits
-  `secret-vetted`). A revealed value renders verbatim in a `<pre>` — base64 when
-  it is not valid UTF-8 — so what the operator sees is what is stored, not a
-  whitespace-collapsed or lossily-decoded rendering of it. The confirmation is
-  bound to the displayed version — in the
-  CSRF token AND in the `UPDATE ... AND current_version = $2` — so a rotation
-  between the two steps cannot vet bytes nobody saw. Both are POST: a URL that
-  renders a credential would sit in browser history.
-- Deletion, also two-step: `POST /ui/secrets/{id}/delete` (confirmation page —
+  deleted meanwhile is refused rather than re-created; sets `operator_vetted =
+  true`). There is no dedicated review page: an unvetted client deposit is
+  marked `operator_vetted = true` (with a `secret-vetted` audit row)
+  automatically when an operator approves a release of it, explicitly names it
+  in an `auto-approve` or `notify-only` policy, adds tags to it, or rotates in
+  their own value. While unvetted, the approval, edit, and policy forms note
+  which client deposited it.
+- Deletion, two-step: `POST /ui/secrets/{id}/delete` (confirmation page —
   what goes with the secret: the live grants that will be revoked, the pending
   requests that lose their stored value, and the standing policies that are
   KEPT because a tag-scoped or wildcard row is about other secrets too, and a
   by-name row would apply again to anything later created under the name) and
   `POST /ui/secrets/{id}/deleted` (carries it out; audits `secret-deleted`).
-  Same version binding as the review flow — CSRF token AND
+  Version-bound via the CSRF token AND
   `DELETE ... AND current_version = $2` — so a rotation between the two steps
   409s instead of destroying bytes the operator never saw. The delete removes
   the secret, its `secret_versions` and its `secret_tags` (`ON DELETE CASCADE`),
@@ -406,9 +404,10 @@ Use `uuid` PKs (`gen_random_uuid()` via pgcrypto or app-generated), `timestamptz
 - `secrets(id, name unique, description, max_tier int, injection_kind text
   ['bearer'|'header'|'basic'], injection_header text null, current_version int,
   enabled bool, operator_vetted bool default true, created_at, updated_at)` —
-  `operator_vetted` is false for a client deposit until an operator reviews it
-  (`POST /ui/secrets/{id}/reviewed`); the policy engine clamps an unvetted
-  secret to at most `require-approval`, exactly like an absent one.
+  `operator_vetted` is false for a client deposit until an operator approves a
+  release of it, names it in an `auto-approve` or `notify-only` policy, adds
+  tags to it, or rotates in their own value; the policy engine clamps an
+  unvetted secret to at most `require-approval`, exactly like an absent one.
 - `secret_versions(id uuid pk, secret_id fk, version int, ciphertext bytea,
   nonce bytea, wrapped_dek bytea, kek_id text, created_at, created_by_request
   uuid null, unique(secret_id, version))` — append-only; only `wrapped_dek`+

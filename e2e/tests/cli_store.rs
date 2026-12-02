@@ -322,30 +322,6 @@ async fn store_accepts_base64_for_non_utf8_values() {
     let out = cli.wait_with_output().expect("waiting for CLI");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, vec![0xff, 0x00, 0xfe]);
-
-    // The review page must show the operator what is actually stored: bytes
-    // that are not UTF-8 render as base64, not as replacement characters.
-    let secrets_page = env.ui_get("/ui/secrets").await.unwrap();
-    let secret_id: String =
-        sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM secrets WHERE name = 'binary-key'")
-            .fetch_one(&env.db)
-            .await
-            .unwrap()
-            .to_string();
-    let review = format!("/ui/secrets/{secret_id}/review");
-    let token = extract_csrf(&secrets_page, &review).expect("review csrf token");
-    let (status, page) = env
-        .ui_post(&review, &[("csrf_token", &token), ("reveal", "1")])
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "review page failed: {page}");
-    assert!(page.contains("not valid UTF-8"), "binary value is flagged");
-    // base64 of ff 00 fe.
-    assert!(page.contains("/wD+"), "the exact bytes are shown: {page}");
-    assert!(
-        !page.contains('\u{fffd}'),
-        "no lossy replacement characters"
-    );
 }
 
 /// The deposit rate cap: an opted-in client that runs away cannot bury the
@@ -392,13 +368,15 @@ async fn deposits_are_rate_capped_per_client() {
 /// depositing client picks the name, so without the unvetted clamp it could
 /// create a secret matching a policy the operator wrote for a credential THEY
 /// intended to store, and have its own bytes released with nobody in the loop.
+/// Approving a release of the deposit implicitly lifts the clamp without a
+/// separate review step.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deposit_cannot_satisfy_a_standing_auto_approve_policy() {
     let env = TestEnv::spawn(SpawnOpts::default()).await.unwrap();
 
     // The operator has a standing auto-approve for a name nothing is stored
-    // under yet — today that clamps to require-approval because the secret
-    // does not exist.
+    // under yet — that clamps to require-approval because the secret does not
+    // exist.
     env.create_policy(&[
         ("client_name", "k8s-agent"),
         ("secret_name", "reserved-name"),
@@ -419,7 +397,7 @@ async fn a_deposit_cannot_satisfy_a_standing_auto_approve_policy() {
     assert_eq!(code, 0, "store failed: {stderr}");
 
     // ...and a matching request STILL waits for a human: the secret exists,
-    // but no operator has reviewed the bytes.
+    // but no operator has accepted it yet.
     let (status, body) = env
         .k8s()
         .create_request(cli_read_request("dep-1", "reserved-name", 60, "please"))
@@ -428,99 +406,53 @@ async fn a_deposit_cannot_satisfy_a_standing_auto_approve_policy() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(
         body["state"], "pending",
-        "an unreviewed deposit must not auto-approve: {body}"
+        "an unvetted deposit must not auto-approve: {body}"
     );
     assert!(body["grant_id"].is_null(), "no grant was minted: {body}");
 
-    // The approval page tells the operator where those bytes came from.
+    // The approval page shows which client deposited the secret.
     let request_id = body["request_id"].as_str().unwrap().to_owned();
     let page = env
         .ui_get(&format!("/ui/requests/{request_id}"))
         .await
         .unwrap();
     assert!(
-        page.contains("not yet reviewed by you"),
-        "approval page flags the unreviewed deposit"
+        page.contains("(deposited by k8s-agent)"),
+        "approval page notes deposit provenance: {page}"
     );
 
-    // Reviewing is a two-step flow: the operator is SHOWN the bytes, then
-    // confirms for the version they actually saw.
+    // No separate review UI, badges, or policy banners.
     let secrets_page = env.ui_get("/ui/secrets").await.unwrap();
-    let secret_id: String =
-        sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM secrets WHERE name = 'reserved-name'")
-            .fetch_one(&env.db)
-            .await
-            .unwrap()
-            .to_string();
     assert!(
-        secrets_page.contains(&format!("/ui/secrets/{secret_id}/review\"")),
-        "the secrets page offers the review action"
+        !secrets_page.contains("/review\""),
+        "no review action on /ui/secrets"
+    );
+    assert!(
+        !secrets_page.contains("not reviewed"),
+        "no not-reviewed badge on /ui/secrets"
+    );
+    let policies_page = env.ui_get("/ui/policies").await.unwrap();
+    assert!(
+        !policies_page.contains("nobody has reviewed them"),
+        "no unvetted banner on /ui/policies"
+    );
+    assert!(
+        policies_page.contains("reserved-name (deposited by k8s-agent)"),
+        "policy picker shows deposit provenance: {policies_page}"
     );
 
-    let review = format!("/ui/secrets/{secret_id}/review");
-    let token = extract_csrf(&secrets_page, &review).expect("review csrf token");
-    let (status, page) = env
-        .ui_post(&review, &[("csrf_token", &token)])
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "review page failed: {page}");
-
-    // The decision page leads with what an operator can actually judge: who
-    // deposited it, and what vetting would switch on.
-    assert!(page.contains("k8s-agent"), "names the depositing client");
-    assert!(
-        page.contains("would begin releasing this secret"),
-        "names the consequence of vetting: {page}"
-    );
-    assert!(
-        page.contains("reserved-name") && page.contains("auto-approve"),
-        "the matching standing policy is listed: {page}"
-    );
-    // The bytes are NOT on the default path.
-    assert!(
-        !page.contains("client-chosen"),
-        "the value is hidden until explicitly revealed"
-    );
-    assert!(page.contains("Reveal stored value"), "reveal is offered");
-
-    // Revealing is an explicit, audited act.
-    let token = extract_csrf(&page, &review).expect("reveal csrf token");
-    let (status, page) = env
-        .ui_post(&review, &[("csrf_token", &token), ("reveal", "1")])
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "reveal failed: {page}");
-    assert!(
-        page.contains("client-chosen"),
-        "the deposited value is shown on request"
-    );
-
-    let confirm = format!("/ui/secrets/{secret_id}/reviewed");
-    let token = extract_csrf(&page, &confirm).expect("confirm csrf token");
-    let version = extract_form_field(&page, &confirm, "reviewed_version").expect("version marker");
-    assert_eq!(version, "1");
-    let (status, body) = env
-        .ui_post(
-            &confirm,
-            &[("csrf_token", &token), ("reviewed_version", &version)],
-        )
-        .await
-        .unwrap();
-    assert!(
-        status.is_redirection(),
-        "mark reviewed failed: {status} {body}"
-    );
-
-    // Seeing a credential is an event, not a page view.
-    let revealed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE kind = 'secret-revealed' \
-         AND secret_name = 'reserved-name'",
+    // Approving that release lifts the unvetted clamp automatically...
+    env.approve(&request_id, &[]).await.unwrap();
+    let vetted_via: String = sqlx::query_scalar(
+        "SELECT detail->>'via' FROM audit_log \
+         WHERE kind = 'secret-vetted' AND secret_name = 'reserved-name'",
     )
     .fetch_one(&env.db)
     .await
     .unwrap();
-    assert_eq!(revealed, 1);
+    assert_eq!(vetted_via, "approval");
 
+    // ...so subsequent requests follow the standing policy.
     let (status, body) = env
         .k8s()
         .create_request(cli_read_request("dep-2", "reserved-name", 60, "please"))
@@ -529,6 +461,170 @@ async fn a_deposit_cannot_satisfy_a_standing_auto_approve_policy() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(
         body["state"], "approved",
-        "a reviewed secret follows the standing policy again: {body}"
+        "approving a deposit lifts the clamp for the standing policy: {body}"
+    );
+}
+
+/// Naming an unvetted deposit in an `auto-approve`/`notify-only` policy or
+/// adding tags to it lifts the unvetted clamp automatically, while a wildcard
+/// or `deny` policy and a tagless settings edit do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_name_and_tags_implicitly_vet_a_deposit() {
+    let env = TestEnv::spawn(SpawnOpts::default()).await.unwrap();
+
+    // 1. Policy path: a wildcard auto-approve and a named deny must NOT vet
+    // a client deposit; a named auto-approve policy DOES vet it.
+    let (code, _, stderr) = run_cli_with_stdin(
+        &env,
+        &["store", "policy-dep", "--max-tier", "cooperating-client"],
+        b"val-1\n",
+    );
+    assert_eq!(code, 0, "store failed: {stderr}");
+
+    // Wildcard auto-approve does not vet existing deposits.
+    env.create_policy(&[
+        ("client_name", "k8s-agent"),
+        ("mechanism", "cli-read"),
+        ("outcome", "auto-approve"),
+        ("priority", "0"),
+        ("max_ttl_seconds", "3600"),
+    ])
+    .await
+    .unwrap();
+    let (_, body) = env
+        .k8s()
+        .create_request(cli_read_request("pol-1", "policy-dep", 60, "try wildcard"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body["state"], "pending",
+        "wildcard policy must not vet an unvetted deposit: {body}"
+    );
+
+    // Named deny for another client must not vet it either.
+    env.create_policy(&[
+        ("client_name", "family-assistant"),
+        ("secret_name", "policy-dep"),
+        ("mechanism", "cli-read"),
+        ("outcome", "deny"),
+        ("priority", "0"),
+    ])
+    .await
+    .unwrap();
+    let vetted: bool =
+        sqlx::query_scalar("SELECT operator_vetted FROM secrets WHERE name = 'policy-dep'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert!(!vetted, "named deny policy must not vet a deposit");
+
+    // Explicitly naming the secret in an auto-approve policy vets it.
+    env.create_policy(&[
+        ("client_name", "k8s-agent"),
+        ("secret_name", "policy-dep"),
+        ("mechanism", "cli-read"),
+        ("outcome", "auto-approve"),
+        ("priority", "0"),
+        ("max_ttl_seconds", "3600"),
+    ])
+    .await
+    .unwrap();
+    let (_, body) = env
+        .k8s()
+        .create_request(cli_read_request("pol-2", "policy-dep", 60, "now named"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body["state"], "approved",
+        "naming a deposit in an auto-approve policy lifts the clamp: {body}"
+    );
+
+    // 2. Tag path: editing description without tags leaves a deposit unvetted;
+    // adding a tag vets it and activates a matching tag-scoped policy.
+    env.create_policy(&[
+        ("client_name", "k8s-agent"),
+        ("secret_tag", "auto-ok"),
+        ("mechanism", "cli-read"),
+        ("outcome", "auto-approve"),
+        ("priority", "0"),
+        ("max_ttl_seconds", "3600"),
+    ])
+    .await
+    .unwrap();
+    let (code, _, stderr) = run_cli_with_stdin(
+        &env,
+        &["store", "tag-dep", "--max-tier", "cooperating-client"],
+        b"val-2\n",
+    );
+    assert_eq!(code, 0, "store failed: {stderr}");
+
+    let secret_id: String =
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM secrets WHERE name = 'tag-dep'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap()
+            .to_string();
+    let edit_url = format!("/ui/secrets/{secret_id}/edit");
+    let update_url = format!("/ui/secrets/{secret_id}");
+
+    // Edit description only (no tags) -> stays unvetted.
+    let edit_page = env.ui_get(&edit_url).await.unwrap();
+    assert!(
+        edit_page.contains("deposited by") && edit_page.contains("k8s-agent"),
+        "edit page shows quiet provenance: {edit_page}"
+    );
+    let token = extract_csrf(&edit_page, &update_url).expect("update csrf token");
+    let (status, body) = env
+        .ui_post(
+            &update_url,
+            &[
+                ("csrf_token", &token),
+                ("description", "updated desc"),
+                ("max_tier", "cooperating-client"),
+                ("injection_kind", "bearer"),
+                ("tags", ""),
+                ("enabled", "on"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(status.is_redirection(), "update failed: {status} {body}");
+    let vetted: bool =
+        sqlx::query_scalar("SELECT operator_vetted FROM secrets WHERE name = 'tag-dep'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert!(!vetted, "tagless edit must not vet a deposit");
+
+    // Now add the tag -> vets it, so the tag-scoped policy auto-approves.
+    let edit_page = env.ui_get(&edit_url).await.unwrap();
+    let token = extract_csrf(&edit_page, &update_url).expect("update csrf token");
+    let (status, body) = env
+        .ui_post(
+            &update_url,
+            &[
+                ("csrf_token", &token),
+                ("description", "tagged"),
+                ("max_tier", "cooperating-client"),
+                ("injection_kind", "bearer"),
+                ("tags", "auto-ok"),
+                ("enabled", "on"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(
+        status.is_redirection(),
+        "tag update failed: {status} {body}"
+    );
+
+    let (_, body) = env
+        .k8s()
+        .create_request(cli_read_request("tag-1", "tag-dep", 60, "now tagged"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body["state"], "approved",
+        "adding a tag lifts the clamp for matching policies: {body}"
     );
 }

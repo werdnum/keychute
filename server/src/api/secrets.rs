@@ -262,7 +262,7 @@ fn deposit_notification(
             max_tier.human_label(),
         ),
         url: Some(format!("{}/ui/secrets", external_url.trim_end_matches('/'))),
-        url_title: Some("Review secrets".to_owned()),
+        url_title: Some("View secrets".to_owned()),
     }
 }
 

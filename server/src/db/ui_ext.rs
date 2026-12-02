@@ -125,6 +125,7 @@ pub async fn approve_request(
         return Ok(ApproveOutcome::NotApprovable);
     };
 
+    let existing_stored = stored_backed && store.is_none();
     if let Some(s) = store {
         // Sealed here, not by the caller: the KEK shared lock is already held,
         // so the key this picks cannot be retired before the version row
@@ -211,6 +212,39 @@ pub async fn approve_request(
     .bind(pt_eph)
     .execute(&mut *tx)
     .await?;
+    if existing_stored {
+        if let Some(secret_id) = grant.secret_id {
+            // Approving a release of a client-deposited secret is explicit
+            // operator consent for it; lift the unvetted clamp in the same
+            // transaction so subsequent standing policies apply without a
+            // separate review step.
+            let vetted_version: Option<i32> = sqlx::query_scalar(
+                "UPDATE secrets SET operator_vetted = true, updated_at = now() \
+                 WHERE id = $1 AND NOT operator_vetted \
+                 RETURNING current_version",
+            )
+            .bind(secret_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(version) = vetted_version {
+                insert_audit(
+                    &mut *tx,
+                    &AuditEvent {
+                        kind: kinds::SECRET_VETTED,
+                        request_id: Some(request_id),
+                        secret_name: Some(grant.secret_name.clone()),
+                        actor: Some(resolved_by.to_owned()),
+                        detail: Some(serde_json::json!({
+                            "version": version,
+                            "via": "approval",
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
+        }
+    }
     insert_audit(
         &mut *tx,
         &AuditEvent {
@@ -304,7 +338,7 @@ pub async fn create_secret_with_version(
 /// own: it clears any unvetted flag left by a client deposit (migration 0007)
 /// in the same statement that bumps the version. Leaving it set would keep
 /// forcing manual approval for a credential the operator just typed, and would
-/// label their own value "not yet reviewed".
+/// still label their own value as client-deposited.
 pub async fn rotate_secret_version(
     db: &PgPool,
     secret_id: Uuid,
@@ -388,8 +422,10 @@ pub enum UpdateSecretOutcome {
 /// Replace a UI-owned secret's settings and tags and audit `secret-updated`,
 /// in one transaction. The new tier, template and enabled flag take effect at
 /// once for live grants too: every grant use revalidates them against the
-/// row (`api::revalidate_grant`, addendum #15). The vetting flag is left
-/// alone — editing the template is not reviewing the value.
+/// row (`api::revalidate_grant`, addendum #15). Adding a tag to an unvetted
+/// client deposit lifts the unvetted clamp (auditing `secret-vetted`); editing
+/// other fields without adding tags leaves it unvetted so disabling or
+/// tightening a deposit cannot accidentally unlock a wildcard policy.
 pub async fn update_secret_settings_audited(
     db: &PgPool,
     secret_id: Uuid,
@@ -415,9 +451,12 @@ pub async fn update_secret_settings_audited(
             .bind(secret_id)
             .fetch_all(&mut *tx)
             .await?;
+    let added_tags = s.tags.iter().any(|t| !prev_tags.contains(t));
+    let vet_now = !prev.operator_vetted && added_tags;
     sqlx::query(
         "UPDATE secrets SET description = $2, max_tier = $3, injection_kind = $4, \
-         injection_header = $5, injection_username = $6, enabled = $7, updated_at = now() \
+         injection_header = $5, injection_username = $6, enabled = $7, \
+         operator_vetted = operator_vetted OR $8, updated_at = now() \
          WHERE id = $1",
     )
     .bind(secret_id)
@@ -427,6 +466,7 @@ pub async fn update_secret_settings_audited(
     .bind(&s.injection_header)
     .bind(&s.injection_username)
     .bind(s.enabled)
+    .bind(vet_now)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM secret_tags WHERE secret_id = $1")
@@ -448,7 +488,7 @@ pub async fn update_secret_settings_audited(
         &mut *tx,
         &AuditEvent {
             kind: kinds::SECRET_UPDATED,
-            secret_name: Some(prev.name),
+            secret_name: Some(prev.name.clone()),
             actor: Some(actor.to_owned()),
             // Server vocabulary only: tier ints, flags and operator-chosen
             // tags. The template's header/username are left out, as in the
@@ -467,6 +507,22 @@ pub async fn update_secret_settings_audited(
         },
     )
     .await?;
+    if vet_now {
+        insert_audit(
+            &mut *tx,
+            &AuditEvent {
+                kind: kinds::SECRET_VETTED,
+                secret_name: Some(prev.name),
+                actor: Some(actor.to_owned()),
+                detail: Some(serde_json::json!({
+                    "version": prev.current_version,
+                    "via": "tags",
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(UpdateSecretOutcome::Updated)
 }
@@ -1828,6 +1884,159 @@ mod tests {
             vec![unswept.id, swept.id]
         );
         assert!(page3.is_empty());
+
+        t.teardown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn implicit_vetting_on_approval_and_tag_addition() -> anyhow::Result<()> {
+        let Some(t) = setup().await? else {
+            return Ok(());
+        };
+        let db = &t.pool;
+        let keyset = test_keyset();
+        let future = Utc::now() + Duration::seconds(600);
+
+        let deposit = |name: &str| {
+            let db = db.clone();
+            let keyset = &keyset;
+            let name = name.to_owned();
+            async move {
+                let id = Uuid::new_v4();
+                let res = crate::db::create_secret_from_client(
+                    &db,
+                    StoreSecretParams {
+                        secret_id: id,
+                        name,
+                        description: String::new(),
+                        max_tier: 2,
+                        injection_kind: "bearer".into(),
+                        injection_header: None,
+                        injection_username: None,
+                        seal: Box::new(move || {
+                            keyset.seal(
+                                &SecretBox::new(b"deposited".as_slice().into()),
+                                AadContext::SecretVersion {
+                                    secret_id: id,
+                                    version: 1,
+                                },
+                            )
+                        }),
+                    },
+                    "k8s-agent",
+                    crate::db::DepositRate {
+                        max_per_window: 20,
+                        window_hours: 1,
+                    },
+                )
+                .await?;
+                assert_eq!(res, crate::db::DepositOutcome::Created(id));
+                Ok::<Uuid, anyhow::Error>(id)
+            }
+        };
+
+        // 1. Approving a release of an unvetted stored secret vets it once.
+        let s1 = deposit("dep-approve").await?;
+        assert!(
+            !crate::db::get_secret_by_name(db, "dep-approve")
+                .await?
+                .unwrap()
+                .operator_vetted
+        );
+
+        let r1 = insert_pending(db, "dep-approve", "v-1", future).await?;
+        let mut gp = grant_params(Some(s1), None);
+        gp.secret_name = "dep-approve".into();
+        let g1 = Uuid::new_v4();
+        assert_eq!(
+            approve_request(db, r1.id, "andrew", g1, &gp, None).await?,
+            ApproveOutcome::Approved(g1)
+        );
+        assert!(
+            crate::db::get_secret_by_name(db, "dep-approve")
+                .await?
+                .unwrap()
+                .operator_vetted
+        );
+
+        // A second approval does not emit a second secret-vetted audit row.
+        let r2 = insert_pending(db, "dep-approve", "v-2", future).await?;
+        let g2 = Uuid::new_v4();
+        assert_eq!(
+            approve_request(db, r2.id, "andrew", g2, &gp, None).await?,
+            ApproveOutcome::Approved(g2)
+        );
+        let vetted_rows: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE kind = $1 AND secret_name = 'dep-approve'",
+        )
+        .bind(kinds::SECRET_VETTED)
+        .fetch_all(db)
+        .await?;
+        assert_eq!(vetted_rows.len(), 1);
+        assert_eq!(vetted_rows[0]["via"], "approval");
+
+        // 2. Editing settings without adding a tag keeps a deposit unvetted;
+        // adding a tag vets it.
+        let s2 = deposit("dep-tags").await?;
+        assert_eq!(
+            update_secret_settings_audited(
+                db,
+                s2,
+                &SecretSettings {
+                    description: "tightened".into(),
+                    max_tier: 0,
+                    injection_kind: "bearer".into(),
+                    injection_header: None,
+                    injection_username: None,
+                    enabled: false,
+                    tags: vec![],
+                },
+                "andrew",
+            )
+            .await?,
+            UpdateSecretOutcome::Updated
+        );
+        assert!(
+            !crate::db::get_secret_by_name(db, "dep-tags")
+                .await?
+                .unwrap()
+                .operator_vetted,
+            "disabling or editing without adding tags must not vet a deposit"
+        );
+
+        assert_eq!(
+            update_secret_settings_audited(
+                db,
+                s2,
+                &SecretSettings {
+                    description: "tagged".into(),
+                    max_tier: 2,
+                    injection_kind: "bearer".into(),
+                    injection_header: None,
+                    injection_username: None,
+                    enabled: true,
+                    tags: vec!["prod".into()],
+                },
+                "andrew",
+            )
+            .await?,
+            UpdateSecretOutcome::Updated
+        );
+        assert!(
+            crate::db::get_secret_by_name(db, "dep-tags")
+                .await?
+                .unwrap()
+                .operator_vetted
+        );
+        let tag_vetted: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE kind = $1 AND secret_name = 'dep-tags'",
+        )
+        .bind(kinds::SECRET_VETTED)
+        .fetch_all(db)
+        .await?;
+        assert_eq!(tag_vetted.len(), 1);
+        assert_eq!(tag_vetted[0]["via"], "tags");
 
         t.teardown().await;
         Ok(())

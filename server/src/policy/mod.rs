@@ -255,12 +255,13 @@ pub fn evaluate(
                 Outcome::Deny => unreachable!("deny rows filtered above"),
             };
             // Never auto-approve (or silently notify) a release of a secret no
-            // human has seen: one that doesn't exist yet, or one a CLIENT
-            // deposited and no operator has reviewed. The second case is what
-            // stops a deposit from being an end-run around this clamp — the
-            // depositing client picks the name, so without it a client could
-            // satisfy a name-scoped or wildcard standing policy with bytes
-            // nobody reviewed and have them released with no human in the loop.
+            // operator has acted on: one that doesn't exist yet, or one a
+            // CLIENT deposited and no operator has approved, tagged, or named
+            // in an unattended policy. The second case stops a deposit from
+            // being an end-run around this clamp — the depositing client picks
+            // the name, so without it a client could satisfy a dangling
+            // name-scoped or wildcard standing policy with bytes no human ever
+            // accepted.
             let unvetted = match secret {
                 None => true,
                 Some(s) => !s.operator_vetted,
