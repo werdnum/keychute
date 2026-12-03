@@ -11,6 +11,7 @@
 //! - Every POST requires the per-form CSRF token AND browser-metadata checks
 //!   (addendum #9).
 
+mod app_js;
 pub mod csrf;
 mod icons;
 mod policy_store;
@@ -58,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(overview_page))
         .route("/ui", get(ui_root))
         .route("/ui/", get(ui_root))
+        .route("/ui/assets/app.js", get(app_js_asset))
         .route("/ui/requests", get(requests_page))
         .route("/ui/requests/{id}", get(request_detail_page))
         .route("/ui/requests/{id}/approve", post(approve))
@@ -80,6 +82,16 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+async fn app_js_asset() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/javascript; charset=utf-8"),
+        )],
+        app_js::APP_JS,
+    )
+}
+
 /// Applied to EVERY ui response, including errors.
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
@@ -87,10 +99,14 @@ async fn security_headers(req: Request, next: Next) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; \
-             form-action 'self'",
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+             frame-ancestors 'none'; form-action 'self'",
         ),
     );
     resp
@@ -224,6 +240,7 @@ fn layout_at(title: &str, current: Option<&str>, body: Markup) -> Markup {
                 meta name="color-scheme" content="light dark";
                 title { (title) " — Keychute" }
                 style { (maud::PreEscaped(style::STYLE)) }
+                script src="/ui/assets/app.js" defer {}
             }
             body {
                 header .topbar {
@@ -314,12 +331,89 @@ fn relative_time(at: DateTime<Utc>, now: DateTime<Utc>) -> Markup {
     html! { span title=(at.format("%Y-%m-%d %H:%M:%S UTC")) { (label) } }
 }
 
+/// Future expiry timestamp with a `data-expires-epoch` attribute so `app.js`
+/// can tick down smoothly while keeping an exact UTC hover tooltip.
+fn relative_expiry(at: DateTime<Utc>, now: DateTime<Utc>) -> Markup {
+    let secs = (at - now).num_seconds();
+    let label = if secs >= 0 {
+        format!("in {}", duration_label(secs.unsigned_abs()))
+    } else {
+        "expired".to_owned()
+    };
+    html! {
+        span data-expires-epoch=(at.timestamp()) title=(at.format("%Y-%m-%d %H:%M:%S UTC")) {
+            (label)
+        }
+    }
+}
+
+/// Clickable monospace secret chip that jumps to `/ui/secrets?q=<name>`.
+fn secret_chip_link(name: &str) -> Markup {
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    q.append_pair("q", name);
+    let href = format!("/ui/secrets?{}", q.finish());
+    html! { a .code-chip .chip-link href=(href) title="Inspect in Secrets" { (name) } }
+}
+
+/// Compact server-parsed scope summary for request queues and active grants.
+fn constraints_summary(raw: &serde_json::Value) -> String {
+    let Ok(c) = serde_json::from_value::<Constraints>(raw.clone()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if !c.methods.is_empty() {
+        parts.push(c.methods.join(", "));
+    }
+    if !c.origins.is_empty() {
+        let hosts: Vec<String> = c.origins.iter().map(origin_field).collect();
+        parts.push(hosts.join(", "));
+    }
+    if !c.path_prefixes.is_empty() {
+        let first = &c.path_prefixes[0];
+        if c.path_prefixes.len() > 1 {
+            parts.push(format!("{first} (+{})", c.path_prefixes.len() - 1));
+        } else {
+            parts.push(first.clone());
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Heuristic similarity check to surface likely typo corrections at the top of
+/// the unstored-secret substitute picker (e.g. `cloudflare-api-key` →
+/// `cloudflare-dns-token`). Generic credential words (`api`, `key`, `token`,
+/// `ssh`, etc.) are excluded so unrelated secrets don't flood the top group.
+fn is_close_secret_match(requested: &str, candidate: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        "api", "key", "keys", "token", "tokens", "secret", "secrets", "pass", "password", "cred",
+        "creds", "auth", "ssh", "pat", "bot", "prod", "dev", "admin", "login", "user", "client",
+        "service", "access", "private", "public",
+    ];
+    let req = requested.to_ascii_lowercase();
+    let cand = candidate.to_ascii_lowercase();
+    if cand.contains(&req) || req.contains(&cand) {
+        return true;
+    }
+    fn split_tokens(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| t.len() >= 3 && !STOPWORDS.contains(t))
+            .collect()
+    }
+    let req_tokens = split_tokens(&req);
+    let cand_tokens = split_tokens(&cand);
+    req_tokens.iter().any(|rt| {
+        cand_tokens
+            .iter()
+            .any(|ct| ct == rt || ct.starts_with(rt) || rt.starts_with(ct))
+    })
+}
+
 fn policy_outcome_badge(outcome: &str) -> Markup {
     let class = match outcome {
         "auto-approve" => "badge badge-warn",
         "deny" => "badge badge-danger",
         "notify-only" => "badge",
-        _ => "badge badge-ok",
+        _ => "badge badge-accent",
     };
     html! { span class=(class) { (outcome) } }
 }
@@ -539,6 +633,9 @@ fn claimed_ssh_target(structured: Option<&serde_json::Value>) -> Option<&str> {
 /// Client-asserted context block. ALL values here are untrusted client input
 /// and render as text nodes only — maud escapes them.
 fn context_block(context: Option<&RequestContext>, mechanism: Mechanism) -> Markup {
+    let ssh_target = context
+        .and_then(|ctx| claimed_ssh_target(ctx.structured.as_ref()))
+        .filter(|_| mechanism == Mechanism::CliRead);
     html! {
         section .context-block {
             div .block-head {
@@ -552,7 +649,7 @@ fn context_block(context: Option<&RequestContext>, mechanism: Mechanism) -> Mark
                 }
             }
             div .block-body {
-                @if mechanism == Mechanism::CliRead {
+                @if mechanism == Mechanism::CliRead && ssh_target.is_none() {
                     p .caveat-note {
                         (icons::alert_triangle())
                         span {
@@ -589,16 +686,16 @@ fn context_block(context: Option<&RequestContext>, mechanism: Mechanism) -> Mark
                                 }
                             }
                         }
-                        @if let Some(ssh_target) = claimed_ssh_target(ctx.structured.as_ref())
-                            .filter(|_| mechanism == Mechanism::CliRead) {
+                        @if let Some(ssh_target) = ssh_target {
                             h3 { "SSH session claimed by the client" }
                             p .code-well { (ssh_target) }
                             p .caveat-note {
                                 (icons::alert_triangle())
                                 span {
-                                    "A claim, not a constraint: tier-2 cli-read releases the SSH key once to "
-                                    "the client container, where keychute ssh loads it into an ephemeral local "
-                                    "ssh-agent without writing it to stdout or disk."
+                                    "Tier-2 caveat — A claim, not a constraint: cli-read releases the "
+                                    "SSH key once to the client container, where keychute ssh loads it "
+                                    "into an ephemeral local ssh-agent without writing it to stdout or "
+                                    "disk (a compromised agent in that container can still access it)."
                                 }
                             }
                         }
@@ -666,11 +763,6 @@ async fn overview_page(
     headers: HeaderMap,
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
-    // Counted in SQL, never listed: the rows behind the first two counts carry
-    // encrypted client context and passthrough payloads, and a page that only
-    // shows a number has no business loading either. The pending count's
-    // expiry predicate is the database clock, matching what /ui/requests
-    // filters on and what the approve transition enforces.
     let pending = db::count_pending(&state.db).await?;
     let grants =
         db::ui_ext::count_active_grants(&state.db, state.config.limits.replay_window_seconds)
@@ -678,13 +770,44 @@ async fn overview_page(
     let policies = db::count_policies(&state.db).await?;
     let secrets = db::count_secrets(&state.db).await?;
 
+    // Only load pending metadata when something is actually waiting, and NEVER
+    // decrypt client context on Overview — this just lets the operator jump
+    // straight from the landing page to a decision in one click.
+    let (now, preview_pending, stored_names) = if pending > 0 {
+        let now = db::db_now(&state.db).await?;
+        let rows: Vec<AccessRequestRow> = db::list_pending(&state.db)
+            .await?
+            .into_iter()
+            .filter(|r| r.expires_at > now)
+            .take(5)
+            .collect();
+        let names: std::collections::HashSet<String> = db::list_secrets(&state.db)
+            .await?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        (Some(now), rows, names)
+    } else {
+        (None, Vec::new(), std::collections::HashSet::new())
+    };
+
     Ok(html_page_at(
         "Overview",
         "/",
         html! {
-            (page_head("Overview", html! {
-                "Credential approvals, active grants, and vault configuration."
-            }))
+            div .page-head-row {
+                (page_head("Overview", html! {
+                    "Credential approvals, active grants, and vault configuration."
+                }))
+                div .page-head-actions {
+                    a .btn .small href="/ui/secrets?new=1#add-secret" {
+                        (icons::plus()) "Add secret"
+                    }
+                    a .btn .small href="/ui/policies?new=1#new-policy" {
+                        (icons::plus()) "New policy"
+                    }
+                }
+            }
 
             @if pending > 0 {
                 div .callout .callout-attention .status-banner {
@@ -698,7 +821,7 @@ async fn overview_page(
                             }
                         }
                         a .btn .small .status-cta href="/ui/requests" {
-                            "Review now" (icons::arrow_right())
+                            "Review all" (icons::arrow_right())
                         }
                     }
                 }
@@ -712,7 +835,9 @@ async fn overview_page(
             }
 
             // Each tile is the section link itself: on a phone the whole card
-            // is the tap target, not a word inside a table cell.
+            // is the tap target, not a word inside a table cell. Keeping the
+            // compact 2x2 stat grid above the pending preview ensures all four
+            // sections remain reachable above the fold on mobile too.
             ul .stats {
                 li {
                     a .stat .stat-alert[pending > 0] href="/ui/requests" {
@@ -759,6 +884,58 @@ async fn overview_page(
                         div .stat-meta {
                             span .stat-name { "Secrets" }
                             span .stat-value { (secrets) " stored" }
+                        }
+                    }
+                }
+            }
+
+            @if let (Some(now), false) = (now, preview_pending.is_empty()) {
+                div .section-head {
+                    h2 { "Waiting for decision" }
+                    @if pending > preview_pending.len() as i64 {
+                        a .btn-link href="/ui/requests" { "All " (pending) " pending →" }
+                    }
+                }
+                div .table-wrap .stack-wrap {
+                    table .stack {
+                        thead {
+                            tr {
+                                th { "Client" } th { "Secret" } th { "Mechanism" }
+                                th { "Scope" } th .numeric { "Age" } th .actions { "Action" }
+                            }
+                        }
+                        tbody {
+                            @for r in &preview_pending {
+                                @let scope = constraints_summary(&r.constraints);
+                                @let is_stored = stored_names.contains(&r.secret_name);
+                                tr {
+                                    td data-label="Client" { b .client-name { (r.client_name) } }
+                                    td data-label="Secret" {
+                                        span {
+                                            @if is_stored {
+                                                (secret_chip_link(&r.secret_name))
+                                            } @else {
+                                                span .code-chip { (r.secret_name) }
+                                                " " span .badge .badge-warn { "unstored" }
+                                            }
+                                        }
+                                    }
+                                    td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
+                                    td .scope-cell data-label="Scope" {
+                                        @if scope.is_empty() { span .muted { "unscoped" } }
+                                        @else { span .mono .muted { (scope) } }
+                                    }
+                                    td .numeric data-label="Age" {
+                                        span {
+                                            (age_label(r.created_at, now))
+                                            span .sub { "exp " (relative_expiry(r.expires_at, now)) }
+                                        }
+                                    }
+                                    td .actions data-label="" {
+                                        a .btn .primary .small href={ "/ui/requests/" (r.id) } { "Review" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -832,7 +1009,7 @@ fn parse_page(raw: Option<&str>) -> UiResult<u32> {
     }
 }
 
-fn requests_tabs(active: RequestsView) -> Markup {
+fn requests_tabs(active: RequestsView, pending_count: i64) -> Markup {
     const TABS: [(RequestsView, &str); 5] = [
         (RequestsView::Pending, "Pending"),
         (
@@ -857,6 +1034,9 @@ fn requests_tabs(active: RequestsView) -> Markup {
             @for (view, label) in TABS {
                 a href=(view.href(1)) aria-current=[(active == view).then_some("page")] {
                     (label)
+                    @if view == RequestsView::Pending && pending_count > 0 {
+                        span .tab-count { (pending_count) }
+                    }
                 }
             }
         }
@@ -883,6 +1063,15 @@ async fn requests_page(
                 .into_iter()
                 .filter(|r| r.expires_at > now)
                 .collect();
+            let stored_names: std::collections::HashSet<String> = db::list_secrets(&state.db)
+                .await?
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            let pending_count = rows.len() as i64;
+            let mut clients: Vec<String> = rows.iter().map(|r| r.client_name.clone()).collect();
+            clients.sort();
+            clients.dedup();
             Ok(html_page_at(
                 "Pending requests",
                 "/ui/requests",
@@ -890,30 +1079,98 @@ async fn requests_page(
                     (page_head("Pending requests", html! {
                         "Access requests awaiting your approval or denial."
                     }))
-                    (requests_tabs(view))
+                    (requests_tabs(view, pending_count))
                     @if rows.is_empty() { (empty_state("No pending requests.")) }
                     @else {
-                        div .table-wrap .stack-wrap {
-                            table .stack {
-                                thead {
-                                    tr {
-                                        th { "Client" } th { "Secret" } th { "Mechanism" }
-                                        th .numeric { "Age" } th .actions { "Action" }
+                        div data-filter-root {
+                            @if rows.len() > 1 {
+                                div .filter-bar role="search" aria-label="Filter pending requests" {
+                                    div .search-wrap {
+                                        (icons::search())
+                                        input type="search" data-filter-query
+                                            placeholder="Filter by client, secret, scope…"
+                                            aria-label="Filter pending requests";
+                                        span .kbd-hint aria-hidden="true" { "/" }
+                                    }
+                                    @if clients.len() > 1 {
+                                        span .select-wrap .filter-select {
+                                            select data-filter-select="client" aria-label="Filter by client" {
+                                                option value="" { "All clients" }
+                                                @for c in &clients { option value=(c) { (c) } }
+                                            }
+                                        }
+                                    }
+                                    span .select-wrap .filter-select {
+                                        select data-filter-select="mechanism" aria-label="Filter by mechanism" {
+                                            option value="" { "All mechanisms" }
+                                            @for m in [Mechanism::Brokered, Mechanism::Autofill, Mechanism::CliRead, Mechanism::DirectRead] {
+                                                option value=(m.as_str()) { (m.as_str()) }
+                                            }
+                                        }
+                                    }
+                                    div .filter-meta {
+                                        span data-filter-count { (rows.len()) " total" }
+                                        button .small type="button" data-filter-clear hidden { "Clear" }
                                     }
                                 }
-                                tbody {
-                                    @for r in &rows {
+                            }
+                            div .table-wrap .stack-wrap data-filter-table {
+                                table .stack {
+                                    thead {
                                         tr {
-                                            td data-label="Client" { b { (r.client_name) } }
-                                            td data-label="Secret" { span .code-chip { (r.secret_name) } }
-                                            td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
-                                            td .numeric data-label="Age" { (age_label(r.created_at, now)) }
-                                            td .actions data-label="" {
-                                                a .btn .primary .small href={ "/ui/requests/" (r.id) } { "Review" }
+                                            th { "Client" } th { "Secret" } th { "Mechanism" }
+                                            th { "Scope" } th .numeric { "Age" } th .actions { "Action" }
+                                        }
+                                    }
+                                    tbody {
+                                        @for r in &rows {
+                                            @let scope = constraints_summary(&r.constraints);
+                                            @let is_stored = stored_names.contains(&r.secret_name);
+                                            @let search_hay = format!(
+                                                "{} {} {} {} {}",
+                                                r.client_name,
+                                                r.secret_name,
+                                                r.mechanism,
+                                                scope,
+                                                if is_stored { "stored" } else { "unstored" }
+                                            );
+                                            tr data-filter-item
+                                                data-search=(search_hay)
+                                                data-client=(r.client_name)
+                                                data-mechanism=(r.mechanism) {
+                                                td data-label="Client" { b .client-name { (r.client_name) } }
+                                                td data-label="Secret" {
+                                                    span {
+                                                        @if is_stored {
+                                                            (secret_chip_link(&r.secret_name))
+                                                        } @else {
+                                                            span .code-chip { (r.secret_name) }
+                                                            " " span .badge .badge-warn { "unstored" }
+                                                        }
+                                                    }
+                                                }
+                                                td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
+                                                td .scope-cell data-label="Scope" {
+                                                    @if scope.is_empty() { span .muted { "unscoped" } }
+                                                    @else { span .mono .muted { (scope) } }
+                                                }
+                                                td .numeric data-label="Age" {
+                                                    span {
+                                                        (age_label(r.created_at, now))
+                                                        span .sub { "exp " (relative_expiry(r.expires_at, now)) }
+                                                    }
+                                                }
+                                                td .actions data-label="" {
+                                                    a .btn .primary .small href={ "/ui/requests/" (r.id) } { "Review" }
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            }
+                            div .empty data-filter-empty hidden {
+                                span .empty-icon aria-hidden="true" { (icons::search()) }
+                                p { "No pending requests match your filter." }
                             }
                         }
                     }
@@ -921,6 +1178,7 @@ async fn requests_page(
             ))
         }
         RequestsView::Past(filter) => {
+            let pending_count = db::count_pending(&state.db).await?;
             let offset = i64::from(page - 1) * PAST_REQUESTS_PAGE_SIZE;
             let mut rows = db::ui_ext::list_past_requests(
                 &state.db,
@@ -944,6 +1202,12 @@ async fn requests_page(
                     ("Expired requests", "No expired requests yet.")
                 }
             };
+            let mut clients: Vec<String> = rows.iter().map(|r| r.client_name.clone()).collect();
+            clients.sort();
+            clients.dedup();
+            let has_auto_rows = rows
+                .iter()
+                .any(|r| r.resolved_by.as_deref() == Some("policy:auto"));
             Ok(html_page_at(
                 title,
                 "/ui/requests",
@@ -952,7 +1216,7 @@ async fn requests_page(
                         "Resolved and expired requests, newest first. Open any request to "
                         "inspect its constraints and retained context."
                     }))
-                    (requests_tabs(view))
+                    (requests_tabs(view, pending_count))
                     @if rows.is_empty() {
                         @if page > 1 {
                             (empty_state("No more past requests on this page."))
@@ -960,57 +1224,118 @@ async fn requests_page(
                             (empty_state(empty_msg))
                         }
                     } @else {
-                        div .table-wrap .stack-wrap {
-                            table .stack {
-                                thead {
-                                    tr {
-                                        th { "Client" } th { "Secret" } th { "Mechanism" }
-                                        th { "Outcome" } th { "Resolved" }
-                                        th .actions { "Action" }
+                        div data-filter-root {
+                            div .filter-bar role="search" aria-label="Filter past requests" {
+                                div .search-wrap {
+                                    (icons::search())
+                                    input type="search" data-filter-query
+                                        placeholder="Filter by client, secret, actor…"
+                                        aria-label="Filter past requests";
+                                    span .kbd-hint aria-hidden="true" { "/" }
+                                }
+                                @if clients.len() > 1 {
+                                    span .select-wrap .filter-select {
+                                        select data-filter-select="client" aria-label="Filter by client" {
+                                            option value="" { "All clients" }
+                                            @for c in &clients { option value=(c) { (c) } }
+                                        }
                                     }
                                 }
-                                tbody {
-                                    @for r in &rows {
-                                        @let released = r.released_secret_name
-                                            .as_deref()
-                                            .unwrap_or(&r.secret_name);
+                                span .select-wrap .filter-select {
+                                    select data-filter-select="mechanism" aria-label="Filter by mechanism" {
+                                        option value="" { "All mechanisms" }
+                                        @for m in [Mechanism::Brokered, Mechanism::Autofill, Mechanism::CliRead, Mechanism::DirectRead] {
+                                            option value=(m.as_str()) { (m.as_str()) }
+                                        }
+                                    }
+                                }
+                                @if has_auto_rows {
+                                    label .filter-toggle {
+                                        input type="checkbox" data-filter-toggle="hide-auto";
+                                        span { "Hide auto-approved" }
+                                    }
+                                }
+                                div .filter-meta {
+                                    span data-filter-count { (rows.len()) " total" }
+                                    button .small type="button" data-filter-clear hidden { "Clear" }
+                                }
+                            }
+                            div .table-wrap .stack-wrap data-filter-table {
+                                table .stack {
+                                    thead {
                                         tr {
-                                            td data-label="Client" { b { (r.client_name) } }
-                                            td data-label="Secret" {
-                                                span .code-chip { (released) }
-                                                @if released != r.secret_name {
-                                                    span .sub {
-                                                        "requested " span .mono { (r.secret_name) }
+                                            th { "Client" } th { "Secret" } th { "Mechanism" }
+                                            th { "Outcome" } th { "Resolved" }
+                                            th .actions { "Action" }
+                                        }
+                                    }
+                                    tbody {
+                                        @for r in &rows {
+                                            @let released = r.released_secret_name
+                                                .as_deref()
+                                                .unwrap_or(&r.secret_name);
+                                            @let is_auto = r.resolved_by.as_deref() == Some("policy:auto");
+                                            @let search_hay = format!(
+                                                "{} {} {} {} {} {}",
+                                                r.client_name,
+                                                released,
+                                                r.secret_name,
+                                                r.mechanism,
+                                                r.state,
+                                                r.resolved_by.as_deref().unwrap_or("")
+                                            );
+                                            tr data-filter-item
+                                                data-search=(search_hay)
+                                                data-client=(r.client_name)
+                                                data-mechanism=(r.mechanism)
+                                                data-auto=[is_auto.then_some("1")] {
+                                                td data-label="Client" { b .client-name { (r.client_name) } }
+                                                td data-label="Secret" {
+                                                    span {
+                                                        (secret_chip_link(released))
+                                                        @if released != r.secret_name {
+                                                            span .sub {
+                                                                "requested " span .mono { (r.secret_name) }
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
-                                            td data-label="Outcome" {
-                                                (request_state_badge(&r.state))
-                                                @if let Some(by) = &r.resolved_by {
-                                                    span .sub {
-                                                        "by " (by)
-                                                        @if r.notify_only { " · notify-only" }
+                                                td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
+                                                td data-label="Outcome" {
+                                                    span {
+                                                        (request_state_badge(&r.state))
+                                                        @if let Some(by) = &r.resolved_by {
+                                                            span .sub {
+                                                                "by " (by)
+                                                                @if r.notify_only { " · notify-only" }
+                                                            }
+                                                        }
+                                                        @if let Some(reason) = r.deny_reason.as_deref()
+                                                            .filter(|s| !s.is_empty() && *s != "denied by operator")
+                                                        {
+                                                            span .sub { (reason) }
+                                                        }
                                                     }
                                                 }
-                                                @if let Some(reason) = r.deny_reason.as_deref()
-                                                    .filter(|s| !s.is_empty() && *s != "denied by operator")
-                                                {
-                                                    span .sub { (reason) }
+                                                td data-label="Resolved" {
+                                                    span {
+                                                        span title=(r.resolved_at.format("%Y-%m-%d %H:%M:%S UTC")) {
+                                                            (past_relative_label(r.resolved_at, now))
+                                                        }
+                                                        span .sub { (r.resolved_at.format("%Y-%m-%d %H:%M UTC")) }
+                                                    }
                                                 }
-                                            }
-                                            td data-label="Resolved" {
-                                                span title=(r.resolved_at.format("%Y-%m-%d %H:%M:%S UTC")) {
-                                                    (past_relative_label(r.resolved_at, now))
+                                                td .actions data-label="" {
+                                                    a .btn .small href={ "/ui/requests/" (r.id) } { "View" }
                                                 }
-                                                span .sub { (r.resolved_at.format("%Y-%m-%d %H:%M UTC")) }
-                                            }
-                                            td .actions data-label="" {
-                                                a .btn .small href={ "/ui/requests/" (r.id) } { "View" }
                                             }
                                         }
                                     }
                                 }
+                            }
+                            div .empty data-filter-empty hidden {
+                                span .empty-icon aria-hidden="true" { (icons::search()) }
+                                p { "No requests on this page match your filter." }
                             }
                         }
                     }
@@ -1289,10 +1614,11 @@ async fn render_request_detail(
         html! {
             div .page-head {
                 a .crumb href="/ui/requests" { "← Pending requests" }
-                h1 { "Access request from " (row.client_name) }
+                h1 { "Access request from " span .client-name { (row.client_name) } }
                 p .lede {
-                    "Created " (age_label(row.created_at, now)) " ago · expires at "
-                    (row.expires_at.format("%Y-%m-%d %H:%M:%S UTC"))
+                    "Created " (age_label(row.created_at, now)) " ago · expires "
+                    (relative_expiry(row.expires_at, now)) " "
+                    span .muted { "(" (row.expires_at.format("%H:%M:%S UTC")) ")" }
                 }
             }
             @if let Some(text) = notice {
@@ -1303,137 +1629,227 @@ async fn render_request_detail(
                     }
                 }
             }
-            (grant_block(mechanism, &constraints, secret_line))
-            (context_block(context.as_ref(), mechanism))
+            @let (close_subs, same_tier_subs, other_subs) = {
+                let mut close = Vec::new();
+                let mut same_tier = Vec::new();
+                let mut other = Vec::new();
+                for s in &substitutes {
+                    if is_close_secret_match(&row.secret_name, &s.name) {
+                        close.push(s);
+                    } else if s.max_tier == mechanism.tier().as_int() {
+                        same_tier.push(s);
+                    } else {
+                        other.push(s);
+                    }
+                }
+                (close, same_tier, other)
+            };
+            @let render_sub_opt = |s: &db::SecretRow| -> Markup {
+                html! {
+                    option value=(substitute_option_value(s)) {
+                        (s.name)
+                        " (version " (s.current_version)
+                        ", max tier: "
+                        (Tier::from_int(s.max_tier).map(|t| t.as_str()).unwrap_or("?"))
+                        // Substituting is a human decision, so an unvetted
+                        // deposit is a legitimate choice here — but the
+                        // operator should know which client chose those bytes.
+                        @if !s.operator_vetted {
+                            @match sub_deposit_origins.get(&s.name) {
+                                Some(client) => { ", deposited by " (client) }
+                                None => { ", deposited by a client" }
+                            }
+                        }
+                        ")"
+                    }
+                }
+            };
+            @let use_sub_groups = !close_subs.is_empty()
+                || (!same_tier_subs.is_empty() && !other_subs.is_empty());
+            @let ttl_presets: Vec<(&str, u64)> = [
+                ("1m", 60u64),
+                ("5m", 300),
+                ("10m", 600),
+                ("30m", 1800),
+                ("1h", 3600),
+            ]
+            .into_iter()
+            .filter(|(_, secs)| *secs < constraints.ttl_seconds)
+            .collect();
+            @let show_max_uses = !mechanism.is_releasing() && constraints.max_uses != Some(1);
 
-            div .card {
-                h2 { "Your decision" }
-                form method="post" action={ "/ui/requests/" (id) "/approve" } {
-                    input type="hidden" name="csrf_token" value=(approve_token);
-                    input type="hidden" name=(F_SECRET_PRESENT) value=(secret_present);
-                    @if secret.is_none() {
-                        fieldset {
-                            legend { "This secret isn't stored yet" }
-                            @if substitutes.is_empty() {
-                                p .muted {
-                                    "No stored secret can serve this tier, so enter the "
-                                    "value to release."
+            div .approval-grid {
+                div .approval-main {
+                    (grant_block(mechanism, &constraints, secret_line))
+                    (context_block(context.as_ref(), mechanism))
+                }
+                aside .approval-side {
+                    div .card {
+                        div .card-head {
+                            h2 { "Your decision" }
+                            @if secret.is_none() {
+                                button .danger .small type="submit" form="deny-form" {
+                                    (icons::x_mark()) "Deny"
                                 }
-                            } @else {
-                                label {
-                                    "Release a stored secret instead"
-                                    span .sub {
-                                        "If the client guessed the name wrong. The grant is "
-                                        "issued against the secret you pick, and the value "
-                                        "field is ignored."
-                                    }
-                                    span .select-wrap {
-                                        select name=(F_SUBSTITUTE) {
-                                            option value="" selected {
-                                                "— none: enter the value below —"
+                            }
+                        }
+                        form method="post" action={ "/ui/requests/" (id) "/approve" } {
+                            input type="hidden" name="csrf_token" value=(approve_token);
+                            input type="hidden" name=(F_SECRET_PRESENT) value=(secret_present);
+                            @if secret.is_none() {
+                                fieldset data-unstored-fieldset {
+                                    legend { "This secret isn't stored yet" }
+                                    @if substitutes.is_empty() {
+                                        p .muted {
+                                            "No stored secret can serve this tier, so enter the "
+                                            "value to release."
+                                        }
+                                    } @else {
+                                        label {
+                                            "Release a stored secret instead"
+                                            span .sub {
+                                                "If the client guessed the name wrong. The grant is "
+                                                "issued against the secret you pick, and the value "
+                                                "field is ignored."
                                             }
-                                            @for s in &substitutes {
-                                                option value=(substitute_option_value(s)) {
-                                                    (s.name)
-                                                    " (version " (s.current_version)
-                                                    ", max tier: "
-                                                    (Tier::from_int(s.max_tier)
-                                                        .map(|t| t.as_str()).unwrap_or("?"))
-                                                    // Substituting is a human decision, so an
-                                                    // unvetted deposit is a legitimate choice
-                                                    // here — but the operator should know which
-                                                    // client chose those bytes.
-                                                    @if !s.operator_vetted {
-                                                        @match sub_deposit_origins.get(&s.name) {
-                                                            Some(client) => { ", deposited by " (client) }
-                                                            None => { ", deposited by a client" }
-                                                        }
+                                            @if substitutes.len() > 6 {
+                                                input .sub-filter type="search" data-select-filter
+                                                    placeholder="Filter stored secrets…"
+                                                    aria-label="Filter stored secrets";
+                                            }
+                                            span .select-wrap {
+                                                select name=(F_SUBSTITUTE) {
+                                                    option value="" selected {
+                                                        "— none: enter the value below —"
                                                     }
-                                                    ")"
+                                                    @if use_sub_groups {
+                                                        @if !close_subs.is_empty() {
+                                                            optgroup label="Closest matches" {
+                                                                @for s in &close_subs { (render_sub_opt(s)) }
+                                                            }
+                                                        }
+                                                        @if !same_tier_subs.is_empty() {
+                                                            optgroup label="Same tier" {
+                                                                @for s in &same_tier_subs { (render_sub_opt(s)) }
+                                                            }
+                                                        }
+                                                        @if !other_subs.is_empty() {
+                                                            optgroup label="Other compatible secrets" {
+                                                                @for s in &other_subs { (render_sub_opt(s)) }
+                                                            }
+                                                        }
+                                                    } @else {
+                                                        @for s in &substitutes { (render_sub_opt(s)) }
+                                                    }
                                                 }
                                             }
                                         }
+                                        p .mode-pill .mode-pill-ok data-substitute-notice hidden {}
                                     }
-                                }
-                            }
-                            label {
-                                @if substitutes.is_empty() { "Secret value" } @else { "Or enter the secret value" }
-                                input type="password" name="secret_value" autocomplete="off"
-                                    autocapitalize="off" autocorrect="off" spellcheck="false";
-                            }
-                            label .check {
-                                input type="checkbox" name="store_secret" value="on";
-                                span {
-                                    "Store this secret in Keychute"
-                                    span .sub { "Otherwise it is released once, to this grant only." }
-                                }
-                            }
-                            details .more {
-                                summary { "Storage options" }
-                                p .muted {
-                                    "Max tier when stored: " b { (default_tier.as_str()) }
-                                    ", the tier you are approving. Widen it later from the "
-                                    "secrets page if you mean to."
-                                }
-                                input type="hidden" name="store_max_tier" value=(default_tier.as_str());
-                                div .field-grid {
-                                    label {
-                                        "Injection kind"
-                                        span .select-wrap {
-                                            select name="injection_kind" {
-                                                option value="bearer" selected { "bearer (Authorization: Bearer …)" }
-                                                option value="header" { "header (named header)" }
-                                                option value="basic" { "basic-password (Authorization: Basic)" }
+                                    div data-manual-secret-block {
+                                        label {
+                                            @if substitutes.is_empty() { "Secret value" } @else { "Or enter the secret value" }
+                                            input type="password" name="secret_value" autocomplete="off"
+                                                autocapitalize="off" autocorrect="off" spellcheck="false";
+                                        }
+                                        label .check {
+                                            input type="checkbox" name="store_secret" value="on";
+                                            span {
+                                                "Store this secret in Keychute"
+                                                span .sub { "Otherwise it is released once, to this grant only." }
+                                            }
+                                        }
+                                        details .more data-storage-options data-injection-form {
+                                            summary { "Storage options" }
+                                            p .muted {
+                                                "Max tier when stored: " b { (default_tier.as_str()) }
+                                                ", the tier you are approving. Widen it later from the "
+                                                "secrets page if you mean to."
+                                            }
+                                            input type="hidden" name="store_max_tier" value=(default_tier.as_str());
+                                            div .field-grid-2 {
+                                                label {
+                                                    "Injection kind"
+                                                    span .select-wrap {
+                                                        select name="injection_kind" {
+                                                            option value="bearer" selected { "bearer (Authorization: Bearer …)" }
+                                                            option value="header" { "header (named header)" }
+                                                            option value="basic" { "basic-password (Authorization: Basic)" }
+                                                        }
+                                                    }
+                                                }
+                                                label data-injection-header-wrap {
+                                                    span data-injection-header-label { "Header name / basic-auth username" }
+                                                    span .sub data-injection-header-sub { "Only for header and basic-password." }
+                                                    input type="text" name="injection_header"
+                                                        autocapitalize="off" autocorrect="off" spellcheck="false";
+                                                }
+                                            }
+                                            label {
+                                                "Description"
+                                                input type="text" name="store_description";
                                             }
                                         }
                                     }
-                                    label {
-                                        "Header name / basic-auth username"
-                                        span .sub { "Only for header and basic-password." }
-                                        input type="text" name="injection_header"
-                                            autocapitalize="off" autocorrect="off" spellcheck="false";
+                                }
+                            }
+                            details .more {
+                                summary { "Narrow the grant" }
+                                p .muted {
+                                    @if show_max_uses {
+                                        "Either value can only shrink what was requested."
+                                    } @else {
+                                        "You can shorten the requested TTL."
                                     }
                                 }
-                                label {
-                                    "Description"
-                                    input type="text" name="store_description";
+                                @if !ttl_presets.is_empty() {
+                                    div .ttl-presets role="group" aria-label="Quick TTL presets" {
+                                        @for (lbl, secs) in &ttl_presets {
+                                            button .preset-btn type="button" data-ttl-preset=(secs) { (lbl) }
+                                        }
+                                        button .preset-btn .is-active type="button" data-ttl-preset="" {
+                                            "Full (" (duration_label(constraints.ttl_seconds)) ")"
+                                        }
+                                    }
+                                }
+                                div .field-grid {
+                                    label {
+                                        "TTL seconds (≤ " (constraints.ttl_seconds) ")"
+                                        input type="number" name="ttl_seconds" min="1" inputmode="numeric"
+                                            max=(constraints.ttl_seconds) placeholder=(constraints.ttl_seconds);
+                                    }
+                                    @if show_max_uses {
+                                        label {
+                                            "Max uses"
+                                            input type="number" name="max_uses" min="1" inputmode="numeric"
+                                                max=[constraints.max_uses]
+                                                placeholder=(constraints.max_uses
+                                                    .map(|n| n.to_string())
+                                                    .unwrap_or_else(|| "unlimited".to_owned()));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    details .more {
-                        summary { "Narrow the grant" }
-                        p .muted { "Either value can only shrink what was requested." }
-                        div .field-grid {
-                            label {
-                                "TTL seconds (≤ " (constraints.ttl_seconds) ")"
-                                input type="number" name="ttl_seconds" min="1" inputmode="numeric"
-                                    max=(constraints.ttl_seconds) placeholder=(constraints.ttl_seconds);
-                            }
-                            label {
-                                "Max uses"
-                                input type="number" name="max_uses" min="1" inputmode="numeric";
+                            div .actions-bar {
+                                button .approve type="submit" { (icons::check()) "Approve" }
+                                // Submits the deny form below: forms cannot nest, and
+                                // this keeps both decisions on one row.
+                                button .danger type="submit" form="deny-form" { (icons::x_mark()) "Deny" }
+                                a .btn-link href="/ui/requests" { "Decide later" }
                             }
                         }
+                        form #deny-form method="post" action={ "/ui/requests/" (id) "/deny" } {
+                            input type="hidden" name="csrf_token" value=(deny_token);
+                        }
                     }
-                    div .actions-bar {
-                        button .approve type="submit" { (icons::check()) "Approve" }
-                        // Submits the deny form below: forms cannot nest, and
-                        // this keeps both decisions on one row.
-                        button .danger type="submit" form="deny-form" { (icons::x_mark()) "Deny" }
-                        a .btn-link href="/ui/requests" { "Decide later" }
+                    // A GET to a pre-filled form: it decides nothing about this
+                    // request, which stays pending until approved or denied above.
+                    div .foot-actions {
+                        a .btn-link href=(new_policy_href(&row.client_name, &row.secret_name, mechanism, &constraints)) {
+                            (icons::plus())
+                            "Create a policy for requests like this"
+                        }
                     }
-                }
-                form #deny-form method="post" action={ "/ui/requests/" (id) "/deny" } {
-                    input type="hidden" name="csrf_token" value=(deny_token);
-                }
-            }
-            // A GET to a pre-filled form: it decides nothing about this
-            // request, which stays pending until approved or denied above.
-            div .foot-actions {
-                a .btn-link href=(new_policy_href(&row.client_name, &row.secret_name, mechanism, &constraints)) {
-                    (icons::plus())
-                    "Create a policy for requests like this"
                 }
             }
         },
@@ -2052,6 +2468,9 @@ async fn grants_page(State(state): State<AppState>, headers: HeaderMap) -> UiRes
     let grants =
         db::ui_ext::list_active_grants(&state.db, state.config.limits.replay_window_seconds)
             .await?;
+    let mut clients: Vec<String> = grants.iter().map(|g| g.client_name.clone()).collect();
+    clients.sort();
+    clients.dedup();
     Ok(html_page_at(
         "Active grants",
         "/ui/grants",
@@ -2061,36 +2480,85 @@ async fn grants_page(State(state): State<AppState>, headers: HeaderMap) -> UiRes
             }))
             @if grants.is_empty() { (empty_state("No active grants.")) }
             @else {
-                div .table-wrap .stack-wrap {
-                    table .stack {
-                        thead {
-                            tr {
-                                th { "Client" } th { "Secret" } th { "Mechanism" }
-                                th { "Expires" } th .numeric { "Uses" } th .actions { "Action" }
+                div data-filter-root {
+                    @if grants.len() > 1 {
+                        div .filter-bar role="search" aria-label="Filter active grants" {
+                            div .search-wrap {
+                                (icons::search())
+                                input type="search" data-filter-query
+                                    placeholder="Filter by client, secret, origin…"
+                                    aria-label="Filter active grants";
+                                span .kbd-hint aria-hidden="true" { "/" }
+                            }
+                            @if clients.len() > 1 {
+                                span .select-wrap .filter-select {
+                                    select data-filter-select="client" aria-label="Filter by client" {
+                                        option value="" { "All clients" }
+                                        @for c in &clients { option value=(c) { (c) } }
+                                    }
+                                }
+                            }
+                            div .filter-meta {
+                                span data-filter-count { (grants.len()) " total" }
+                                button .small type="button" data-filter-clear hidden { "Clear" }
                             }
                         }
-                        tbody {
-                            @for g in &grants {
+                    }
+                    div .table-wrap .stack-wrap data-filter-table {
+                        table .stack {
+                            thead {
                                 tr {
-                                    td data-label="Client" { b { (g.client_name) } }
-                                    td data-label="Secret" { span .code-chip { (g.secret_name) } }
-                                    td data-label="Mechanism" { (mechanism_badge(&g.mechanism)) }
-                                    td data-label="Expires" { (relative_time(g.not_after, db_now)) }
-                                    td .numeric data-label="Uses" {
-                                        (g.use_count)
-                                        @if let Some(m) = g.max_uses { " / " (m) }
-                                        @else { span .muted { " / unlimited" } }
-                                    }
-                                    td .actions data-label="" {
-                                        form method="post" action={ "/ui/grants/" (g.id) "/revoke" } .inline {
-                                            input type="hidden" name="csrf_token"
-                                                value=(csrf::issue_token(&state.keyset, R_REVOKE, &g.id.to_string(), &op.subject, "", now));
-                                            button .danger .small type="submit" { "Revoke" }
+                                    th { "Client" } th { "Secret" } th { "Mechanism" }
+                                    th { "Scope" } th { "Expires" } th .numeric { "Uses" }
+                                    th .actions { "Action" }
+                                }
+                            }
+                            tbody {
+                                @for g in &grants {
+                                    @let scope = constraints_summary(&g.constraints);
+                                    @let search_hay = format!(
+                                        "{} {} {} {}",
+                                        g.client_name, g.secret_name, g.mechanism, scope
+                                    );
+                                    tr data-filter-item
+                                        data-search=(search_hay)
+                                        data-client=(g.client_name) {
+                                        td data-label="Client" { b .client-name { (g.client_name) } }
+                                        td data-label="Secret" { (secret_chip_link(&g.secret_name)) }
+                                        td data-label="Mechanism" { (mechanism_badge(&g.mechanism)) }
+                                        td .scope-cell data-label="Scope" {
+                                            @if scope.is_empty() {
+                                                span .muted { "—" }
+                                            } @else {
+                                                span .muted .mono { (scope) }
+                                            }
+                                        }
+                                        td data-label="Expires" { (relative_expiry(g.not_after, db_now)) }
+                                        td .numeric data-label="Uses" {
+                                            span {
+                                                (g.use_count)
+                                                @if let Some(m) = g.max_uses { " / " (m) }
+                                                @else { span .muted { " / unlimited" } }
+                                            }
+                                        }
+                                        td .actions data-label="" {
+                                            div .row-actions {
+                                                a .btn .small href={ "/ui/requests/" (g.request_id) } { "Request" }
+                                                form method="post" action={ "/ui/grants/" (g.id) "/revoke" } .inline {
+                                                    input type="hidden" name="csrf_token"
+                                                        value=(csrf::issue_token(&state.keyset, R_REVOKE, &g.id.to_string(), &op.subject, "", now));
+                                                    button .danger .small type="submit" { "Revoke" }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                    div .empty data-filter-empty hidden {
+                        span .empty-icon aria-hidden="true" { (icons::search()) }
+                        p { "No active grants match your filter." }
                     }
                 }
             }
@@ -2223,6 +2691,10 @@ struct PolicyPrefill {
     max_ttl: Option<String>,
     #[serde(default)]
     max_uses: Option<String>,
+    /// `?new=1` opens the "New policy" panel without showing the "Pre-filled
+    /// from a request" banner.
+    #[serde(default)]
+    new: Option<String>,
 }
 
 impl PolicyPrefill {
@@ -2469,7 +2941,7 @@ fn policy_form(
     cancel_href: Option<&str>,
 ) -> Markup {
     html! {
-        form method="post" action=(action) {
+        form method="post" action=(action) data-policy-form {
             input type="hidden" name="csrf_token" value=(csrf_token);
             div .field-grid {
                 label {
@@ -2503,8 +2975,10 @@ fn policy_form(
             }
             // Visible, not under "More conditions": the handler refuses a
             // brokered auto-approve or notify-only rule without one.
-            label {
-                "Origins " span .muted { "(host[:port], one per line)" }
+            label data-policy-origins-wrap {
+                "Origins "
+                span .muted { "(host[:port], one per line) " }
+                span .badge .badge-warn data-origins-required-badge hidden { "Required" }
                 span .sub {
                     "Required for a brokered auto-approve or notify-only policy."
                 }
@@ -2528,12 +3002,12 @@ fn policy_form(
                         input type="number" name="priority" value=(v.priority) inputmode="numeric";
                     }
                 }
-                label {
+                label data-policy-http-scope {
                     "Methods " span .muted { "(comma/space separated, blank = unconstrained)" }
                     input type="text" name="methods" value=(v.methods)
                         autocapitalize="characters" autocorrect="off" spellcheck="false";
                 }
-                label {
+                label data-policy-http-scope {
                     "Path prefixes " span .muted { "(one per line, blank = unconstrained)" }
                     textarea name="path_prefixes" rows="3"
                         autocapitalize="off" autocorrect="off" spellcheck="false" {
@@ -2559,6 +3033,7 @@ fn policy_form(
                     }
                 }
             }
+            div .rule-preview data-policy-preview aria-live="polite" {}
             div .actions-bar {
                 button .primary type="submit" { (submit_label) }
                 @if let Some(href) = cancel_href {
@@ -2576,18 +3051,85 @@ async fn policies_page(
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
     let now = Utc::now();
-    let policies = db::list_policies(&state.db).await?;
+    let mut policies = db::list_policies(&state.db).await?;
+    // Order by evaluation salience: deny rules first, then specific clients
+    // before wildcards, then named secrets/tags, then highest priority first.
+    policies.sort_by(|a, b| {
+        let a_deny = u8::from(a.outcome != "deny");
+        let b_deny = u8::from(b.outcome != "deny");
+        (
+            a_deny,
+            a.client_name.is_none(),
+            a.client_name.as_deref().unwrap_or(""),
+            a.secret_name.is_none() && a.secret_tag.is_none(),
+            a.secret_name.as_deref().unwrap_or(""),
+            a.secret_tag.as_deref().unwrap_or(""),
+            std::cmp::Reverse(a.priority),
+        )
+            .cmp(&(
+                b_deny,
+                b.client_name.is_none(),
+                b.client_name.as_deref().unwrap_or(""),
+                b.secret_name.is_none() && b.secret_tag.is_none(),
+                b.secret_name.as_deref().unwrap_or(""),
+                b.secret_tag.as_deref().unwrap_or(""),
+                std::cmp::Reverse(b.priority),
+            ))
+    });
+    let secret_names_by_id: std::collections::HashMap<Uuid, String> = db::list_secrets(&state.db)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+    let mut secrets_by_tag: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (secret_id, tag) in db::list_tag_assignments(&state.db).await? {
+        if let Some(name) = secret_names_by_id.get(&secret_id) {
+            secrets_by_tag.entry(tag).or_default().push(name.clone());
+        }
+    }
+    let mut clients: Vec<String> = policies
+        .iter()
+        .filter_map(|p| p.client_name.clone())
+        .collect();
+    clients.sort();
+    clients.dedup();
+    let has_any_client_rule = policies.iter().any(|p| p.client_name.is_none());
+
     let pickers = policy_pickers(&state).await?;
     let prefilled = !prefill.is_empty();
+    let open_new = non_empty(&prefill.new).is_some();
+    let panel_open = policies.is_empty() || prefilled || open_new;
     let values = PolicyFormValues::from_prefill(&prefill);
     let create_token = csrf::issue_token(&state.keyset, R_POLICY_CREATE, "", &op.subject, "", now);
     Ok(html_page_at(
         "Policies",
         "/ui/policies",
         html! {
-            (page_head("Standing policies", html! {
-                "Rules applied to a request before it reaches you."
-            }))
+            div .page-head .page-head-row {
+                div .page-head-text {
+                    h1 { "Standing policies" }
+                    p .lede { "Rules applied to a request before it reaches you." }
+                }
+                div .page-head-actions {
+                    button .primary type="button"
+                        data-open-panel="new-policy"
+                        aria-controls="new-policy"
+                        aria-expanded=(if panel_open { "true" } else { "false" }) {
+                        (icons::plus()) "New policy"
+                    }
+                }
+            }
+            details #new-policy .panel open[panel_open] {
+                summary { "New policy" }
+                @if prefilled {
+                    p .muted {
+                        "Pre-filled from a request. Review every field, and pick an "
+                        "outcome, before creating the rule."
+                    }
+                }
+                (policy_form("/ui/policies", &create_token, "Create policy", &values, &pickers, None))
+            }
             details .more {
                 summary { "How a request is matched" }
                 p .muted {
@@ -2598,66 +3140,144 @@ async fn policies_page(
             }
             @if policies.is_empty() { (empty_state("No policy rows.")) }
             @else {
-                div .table-wrap .stack-wrap {
-                    table .stack {
-                        thead {
-                            tr {
-                                th { "Client" } th { "Secret" } th { "Mechanism" } th { "Outcome" }
-                                th { "Conditions" } th .actions { "Action" }
+                div data-filter-root {
+                    div .filter-bar role="search" aria-label="Filter policies" {
+                        div .search-wrap {
+                            (icons::search())
+                            input type="search" data-filter-query
+                                placeholder="Filter by client, secret, tag, origin…"
+                                aria-label="Filter policies";
+                            span .kbd-hint aria-hidden="true" { "/" }
+                        }
+                        @if !clients.is_empty() || has_any_client_rule {
+                            span .select-wrap .filter-select {
+                                select data-filter-select="client" aria-label="Filter by client" {
+                                    option value="" { "All clients" }
+                                    @for c in &clients { option value=(c) { (c) } }
+                                    @if has_any_client_rule {
+                                        option value="any" { "any (wildcard)" }
+                                    }
+                                }
                             }
                         }
-                        tbody {
-                            @for p in &policies {
+                        span .select-wrap .filter-select {
+                            select data-filter-select="mechanism" aria-label="Filter by mechanism" {
+                                option value="" { "All mechanisms" }
+                                @for m in [Mechanism::Brokered, Mechanism::Autofill, Mechanism::CliRead, Mechanism::DirectRead] {
+                                    option value=(m.as_str()) { (m.as_str()) }
+                                }
+                            }
+                        }
+                        div .filter-pills role="group" aria-label="Filter by outcome" {
+                            @for o in ["deny", "auto-approve", "notify-only", "require-approval"] {
+                                button .filter-pill type="button"
+                                    data-filter-pill="outcome"
+                                    data-filter-value=(o)
+                                    aria-pressed="false" {
+                                    (o)
+                                }
+                            }
+                        }
+                        div .filter-meta {
+                            span data-filter-count { (policies.len()) " total" }
+                            button .small type="button" data-filter-clear hidden { "Clear" }
+                        }
+                    }
+                    div .table-wrap .stack-wrap data-filter-table {
+                        table .stack {
+                            thead {
                                 tr {
-                                    td data-label="Client" {
-                                        @match &p.client_name {
-                                            Some(c) => { b { (c) } }
-                                            None => { span .muted { "any" } }
-                                        }
-                                    }
-                                    td data-label="Secret" {
-                                        @if let Some(s) = &p.secret_name { span .code-chip { (s) } }
-                                        @else if let Some(t) = &p.secret_tag { span .code-chip { "tag:" (t) } }
-                                        @else { span .muted { "any" } }
-                                    }
-                                    td data-label="Mechanism" { (mechanism_badge(&p.mechanism)) }
-                                    td data-label="Outcome" { (policy_outcome_badge(&p.outcome)) }
-                                    td data-label="Conditions" {
-                                        @let conditions = policy_conditions(p);
-                                        span .muted {
-                                            @if !conditions.is_empty() { (conditions.join(" · ")) }
-                                            span .sub { "by " (p.created_by) }
-                                        }
-                                    }
-                                    td .actions data-label="" {
-                                        @if p.managed_by_config {
-                                            span .badge .muted title="Provisioned from config; edit it there" { "config" }
-                                        } @else {
-                                        div .row-actions {
-                                            a .btn .small href={ "/ui/policies/" (p.id) "/edit" } { "Edit" }
-                                            form method="post" action={ "/ui/policies/" (p.id) "/delete" } .inline {
-                                                input type="hidden" name="csrf_token"
-                                                    value=(csrf::issue_token(&state.keyset, R_POLICY_DELETE, &p.id.to_string(), &op.subject, "", now));
-                                                button .danger .quiet .small type="submit" { "Delete" }
+                                    th { "Client" } th { "Secret" } th { "Mechanism" } th { "Outcome" }
+                                    th { "Conditions" } th .actions { "Action" }
+                                }
+                            }
+                            tbody {
+                                @for p in &policies {
+                                    @let conditions = policy_conditions(p);
+                                    @let cond_text = conditions.join(" · ");
+                                    @let tag_matches = p.secret_tag.as_deref()
+                                        .and_then(|t| secrets_by_tag.get(t));
+                                    @let tag_search = tag_matches
+                                        .map(|v| v.join(" "))
+                                        .unwrap_or_default();
+                                    @let search_hay = format!(
+                                        "{} {} {} {} {} {} {} {}",
+                                        p.client_name.as_deref().unwrap_or("any"),
+                                        p.secret_name.as_deref().unwrap_or(""),
+                                        p.secret_tag.as_deref().map(|t| format!("tag:{t}")).unwrap_or_default(),
+                                        tag_search,
+                                        p.mechanism,
+                                        p.outcome,
+                                        cond_text,
+                                        p.created_by,
+                                    );
+                                    tr data-filter-item
+                                        data-search=(search_hay)
+                                        data-client=(p.client_name.as_deref().unwrap_or("any"))
+                                        data-mechanism=(p.mechanism)
+                                        data-outcome=(p.outcome) {
+                                        td data-label="Client" {
+                                            @match &p.client_name {
+                                                Some(c) => { b .client-name { (c) } }
+                                                None => { span .muted { "any" } }
                                             }
                                         }
+                                        td data-label="Secret" {
+                                            @if let Some(s) = &p.secret_name {
+                                                (secret_chip_link(s))
+                                            } @else if let Some(t) = &p.secret_tag {
+                                                @let tag_href = {
+                                                    let mut q = url::form_urlencoded::Serializer::new(String::new());
+                                                    q.append_pair("tag", t);
+                                                    format!("/ui/secrets?{}", q.finish())
+                                                };
+                                                span {
+                                                    a .code-chip .chip-link href=(tag_href) title="View tagged secrets" {
+                                                        "tag:" (t)
+                                                    }
+                                                    @if let Some(matched) = tag_matches {
+                                                        span .sub {
+                                                            (matched.len())
+                                                            @if matched.len() == 1 { " secret" } @else { " secrets" }
+                                                        }
+                                                    }
+                                                }
+                                            } @else {
+                                                span .muted { "any" }
+                                            }
+                                        }
+                                        td data-label="Mechanism" { (mechanism_badge(&p.mechanism)) }
+                                        td data-label="Outcome" { (policy_outcome_badge(&p.outcome)) }
+                                        td .conditions-cell data-label="Conditions" {
+                                            span .muted {
+                                                @if !cond_text.is_empty() { (cond_text) }
+                                                span .sub { "by " (p.created_by) }
+                                            }
+                                        }
+                                        td .actions data-label="" {
+                                            @if p.managed_by_config {
+                                                span .badge .muted title="Provisioned from config; edit it there" { "config" }
+                                            } @else {
+                                                div .row-actions {
+                                                    a .btn .small href={ "/ui/policies/" (p.id) "/edit" } { "Edit" }
+                                                    form method="post" action={ "/ui/policies/" (p.id) "/delete" } .inline {
+                                                        input type="hidden" name="csrf_token"
+                                                            value=(csrf::issue_token(&state.keyset, R_POLICY_DELETE, &p.id.to_string(), &op.subject, "", now));
+                                                        button .danger .quiet .small type="submit" data-confirm-click="Confirm?" { "Delete" }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
-            details #new-policy .panel open[policies.is_empty() || prefilled] {
-                summary { "New policy" }
-                @if prefilled {
-                    p .muted {
-                        "Pre-filled from a request. Review every field, and pick an "
-                        "outcome, before creating the rule."
+                    div .empty data-filter-empty hidden {
+                        span .empty-icon aria-hidden="true" { (icons::search()) }
+                        p { "No policies match your filter." }
                     }
                 }
-                (policy_form("/ui/policies", &create_token, "Create policy", &values, &pickers, None))
             }
         },
     ))
@@ -2967,113 +3587,95 @@ async fn delete_policy(
 // ---------------------------------------------------------------------------
 // Secrets
 
-async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiResult<Html<String>> {
+#[derive(Deserialize, Default)]
+struct SecretsQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    /// `?new=1` opens the "Add or rotate a secret" panel immediately.
+    #[serde(default)]
+    new: Option<String>,
+}
+
+async fn secrets_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SecretsQuery>,
+) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
     let now = Utc::now();
     let secrets = db::list_secrets(&state.db).await?;
     let mut tags_by_secret: std::collections::HashMap<Uuid, Vec<String>> =
         std::collections::HashMap::new();
+    let mut all_tags: Vec<String> = Vec::new();
     for (secret_id, tag) in db::list_tag_assignments(&state.db).await? {
+        all_tags.push(tag.clone());
         tags_by_secret.entry(secret_id).or_default().push(tag);
     }
+    all_tags.sort();
+    all_tags.dedup();
+    let has_config_secrets = secrets.iter().any(|s| s.managed_by_config);
+    let ui_secrets_attr = secrets
+        .iter()
+        .filter(|s| !s.managed_by_config)
+        .map(|s| format!("{}:{}", s.current_version, s.name))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config_secrets_attr = secrets
+        .iter()
+        .filter(|s| s.managed_by_config)
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let panel_open = secrets.is_empty() || non_empty(&query.new).is_some();
+    let initial_q = non_empty(&query.q).unwrap_or("");
+    let initial_tag = non_empty(&query.tag).unwrap_or("");
     let token = csrf::issue_token(&state.keyset, R_SECRET_SAVE, "", &op.subject, "", now);
     Ok(html_page_at(
         "Secrets",
         "/ui/secrets",
         html! {
-            (page_head("Stored secrets", html! {
-                "Each secret is capped at the broadest tier it can ever be released through."
-            }))
-            @if secrets.is_empty() { (empty_state("No stored secrets.")) }
-            @else {
-                div .table-wrap .stack-wrap {
-                    table .stack {
-                        thead {
-                            tr {
-                                th { "Name" } th { "Max tier" } th { "Injection" }
-                                th { "Status" } th .actions { "Action" }
-                            }
-                        }
-                        tbody {
-                            @for s in &secrets {
-                                tr {
-                                    td data-label="Name" {
-                                        span {
-                                            span .code-chip { (s.name) }
-                                            " " span .muted .numeric title="Version" { "v" (s.current_version) }
-                                            @if !s.description.is_empty() {
-                                                span .sub { (s.description) }
-                                            }
-                                            @if let Some(tags) = tags_by_secret.get(&s.id) {
-                                                span .sub .mono { @for t in tags { "tag:" (t) " " } }
-                                            }
-                                        }
-                                    }
-                                    td data-label="Max tier" {
-                                        @match Tier::from_int(s.max_tier) {
-                                            Some(t) => { (tier_badge(t)) }
-                                            None => { span .badge .muted { "?" } }
-                                        }
-                                    }
-                                    td data-label="Injection" {
-                                        span .mono {
-                                            (s.injection_kind)
-                                            // Both free-text fields are shown: for kind 'basic'
-                                            // the account identity lives in injection_username,
-                                            // and the proxy builds the Authorization header from
-                                            // it.
-                                            @if let Some(h) = &s.injection_header { " (" (h) ")" }
-                                            @if let Some(u) = &s.injection_username { " (user: " (u) ")" }
-                                        }
-                                    }
-                                    td data-label="Status" {
-                                        span .badges {
-                                            @if !s.enabled { span .badge .badge-danger { "disabled" } }
-                                            @if s.enabled { span .badge .badge-ok { "ready" } }
-                                        }
-                                    }
-                                    td .actions data-label="" {
-                                        div .row-actions {
-                                        // Goes to a confirmation page, never
-                                        // straight to the delete: this is the
-                                        // one action that destroys credential
-                                        // bytes.
-                                        @if s.managed_by_config {
-                                            span .badge .muted title="Provisioned from config; edit it there" { "config" }
-                                        } @else {
-                                        a .btn .small href={ "/ui/secrets/" (s.id) "/edit" } { "Edit" }
-                                        form method="post"
-                                            action={ "/ui/secrets/" (s.id) "/delete" } .inline {
-                                            input type="hidden" name="csrf_token"
-                                                value=(csrf::issue_token(&state.keyset, R_SECRET_DELETE, &s.id.to_string(), &op.subject, "", now));
-                                            button .danger .quiet .small type="submit" { "Delete" }
-                                        }
-                                        }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            div .page-head .page-head-row {
+                div .page-head-text {
+                    h1 { "Stored secrets" }
+                    p .lede {
+                        "Each secret is capped at the broadest tier it can ever be released through."
+                    }
+                }
+                div .page-head-actions {
+                    button .primary type="button"
+                        data-open-panel="add-secret"
+                        aria-controls="add-secret"
+                        aria-expanded=(if panel_open { "true" } else { "false" }) {
+                        (icons::plus()) "Add secret"
                     }
                 }
             }
-            details .panel open[secrets.is_empty()] {
+            details #add-secret .panel open[panel_open] {
                 summary { "Add or rotate a secret" }
                 p .muted {
                     "If the name matches an existing secret, the value is rotated in as a "
                     "new version. Otherwise a new secret is created."
                 }
-                form method="post" action="/ui/secrets" {
+                form method="post" action="/ui/secrets"
+                    data-secret-save-form
+                    data-injection-form
+                    data-ui-secrets=(ui_secrets_attr)
+                    data-config-secrets=(config_secrets_attr) {
                     input type="hidden" name="csrf_token" value=(token);
-                    div .field-grid {
+                    div .field-grid-2 {
                         label {
                             "Name"
                             // Suggestions, not a picker: a new name is just as
                             // valid as an existing one (which rotates it).
+                            // Config-managed secrets cannot be rotated from the UI.
                             input type="text" name="name" required list="secret-names"
                                 autocapitalize="off" autocorrect="off" spellcheck="false";
                             datalist #secret-names {
-                                @for s in &secrets { option value=(s.name) {} }
+                                @for s in secrets.iter().filter(|s| !s.managed_by_config) {
+                                    option value=(s.name) {}
+                                }
                             }
                         }
                         label {
@@ -3082,11 +3684,12 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                                 autocapitalize="off" autocorrect="off" spellcheck="false";
                         }
                     }
-                    details .more {
+                    div .mode-pill data-secret-mode-status hidden {}
+                    details .more data-new-secret-settings {
                         summary { "Settings for a new secret" }
                         p .muted { "Ignored when rotating an existing secret: use its Edit page to change those." }
-                        div .field-grid {
-                            label {
+                        div .field-grid-2 {
+                            label .span-2 {
                                 "Description"
                                 input type="text" name="description";
                             }
@@ -3111,13 +3714,13 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                                     }
                                 }
                             }
-                            label {
-                                "Header name / basic-auth username / SigV4 access key id"
-                                span .sub { "Only for header, basic-password and aws-sigv4." }
+                            label data-injection-header-wrap {
+                                span data-injection-header-label { "Header name / basic-auth username / SigV4 access key id" }
+                                span .sub data-injection-header-sub { "Only for header, basic-password and aws-sigv4." }
                                 input type="text" name="injection_header"
                                     autocapitalize="off" autocorrect="off" spellcheck="false";
                             }
-                            label {
+                            label data-injection-scope-wrap {
                                 "SigV4 scope"
                                 span .sub { "Only for aws-sigv4: region/s3. The value is the secret access key." }
                                 input type="text" name="injection_scope" placeholder="us-east-1/s3"
@@ -3127,6 +3730,170 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                     }
                     div .actions-bar {
                         button .primary type="submit" { "Save" }
+                    }
+                }
+            }
+            @if secrets.is_empty() { (empty_state("No stored secrets.")) }
+            @else {
+                div data-filter-root {
+                    div .filter-bar role="search" aria-label="Filter stored secrets" {
+                        div .search-wrap {
+                            (icons::search())
+                            input type="search" data-filter-query
+                                value=(initial_q)
+                                placeholder="Filter by name, description, tag…"
+                                aria-label="Filter stored secrets";
+                            span .kbd-hint aria-hidden="true" { "/" }
+                        }
+                        span .select-wrap .filter-select {
+                            select data-filter-select="tier" aria-label="Filter by max tier" {
+                                option value="" { "All tiers" }
+                                @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
+                                    option value=(t.as_str()) { (t.as_str()) }
+                                }
+                            }
+                        }
+                        @if !all_tags.is_empty() {
+                            span .select-wrap .filter-select {
+                                select data-filter-select="tag" aria-label="Filter by tag" {
+                                    option value="" { "All tags" }
+                                    @for t in &all_tags {
+                                        option value=(t) selected[initial_tag == t] { "tag:" (t) }
+                                    }
+                                }
+                            }
+                        }
+                        @if has_config_secrets {
+                            span .select-wrap .filter-select {
+                                select data-filter-select="source" aria-label="Filter by source" {
+                                    option value="" { "All sources" }
+                                    option value="ui" { "UI-managed" }
+                                    option value="config" { "Config-managed" }
+                                }
+                            }
+                        }
+                        div .filter-meta {
+                            span data-filter-count { (secrets.len()) " total" }
+                            button .small type="button" data-filter-clear hidden { "Clear" }
+                        }
+                    }
+                    div .table-wrap .stack-wrap data-filter-table {
+                        table .stack {
+                            thead {
+                                tr {
+                                    th { "Name" } th { "Max tier" } th { "Injection" }
+                                    th { "Status" } th .actions { "Action" }
+                                }
+                            }
+                            tbody {
+                                @for s in &secrets {
+                                    @let tier_str = Tier::from_int(s.max_tier)
+                                        .map(|t| t.as_str())
+                                        .unwrap_or("");
+                                    @let row_tags = tags_by_secret
+                                        .get(&s.id)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    @let tags_attr = row_tags.join(" ");
+                                    @let tag_search = row_tags
+                                        .iter()
+                                        .map(|t| format!("tag:{t} {t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    @let search_hay = format!(
+                                        "{} {} {} {} {} {} {}",
+                                        s.name,
+                                        s.description,
+                                        tier_str,
+                                        s.injection_kind,
+                                        s.injection_header.as_deref().unwrap_or(""),
+                                        s.injection_username.as_deref().unwrap_or(""),
+                                        tag_search,
+                                    );
+                                    tr data-filter-item
+                                        data-search=(search_hay)
+                                        data-tier=(tier_str)
+                                        data-tag=(tags_attr)
+                                        data-source=(if s.managed_by_config { "config" } else { "ui" }) {
+                                        td data-label="Name" {
+                                            span {
+                                                span .code-chip { (s.name) }
+                                                " " span .muted .numeric title="Version" { "v" (s.current_version) }
+                                                @if !s.description.is_empty() {
+                                                    span .sub { (s.description) }
+                                                }
+                                                @if !row_tags.is_empty() {
+                                                    span .tag-list {
+                                                        @for t in row_tags {
+                                                            @let tag_href = {
+                                                                let mut q = url::form_urlencoded::Serializer::new(String::new());
+                                                                q.append_pair("tag", t);
+                                                                format!("/ui/secrets?{}", q.finish())
+                                                            };
+                                                            a .tag-chip data-tag-chip=(t) href=(tag_href) { "tag:" (t) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        td data-label="Max tier" {
+                                            @match Tier::from_int(s.max_tier) {
+                                                Some(t) => { (tier_badge(t)) }
+                                                None => { span .badge .muted { "?" } }
+                                            }
+                                        }
+                                        td data-label="Injection" {
+                                            span .mono {
+                                                (s.injection_kind)
+                                                // Both free-text fields are shown: for kind 'basic'
+                                                // the account identity lives in injection_username,
+                                                // and for 'aws-sigv4' it holds the access key ID.
+                                                @if let Some(h) = &s.injection_header { " (" (h) ")" }
+                                                @if let Some(u) = &s.injection_username {
+                                                    @if s.injection_kind == "aws-sigv4" {
+                                                        " (key: " (u) ")"
+                                                    } @else {
+                                                        " (user: " (u) ")"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        td data-label="Status" {
+                                            span .badges {
+                                                @if !s.enabled { span .badge .badge-danger { "disabled" } }
+                                                @if s.enabled { span .badge .badge-ok { "ready" } }
+                                            }
+                                        }
+                                        td .actions data-label="" {
+                                            div .row-actions {
+                                                // Goes to a confirmation page, never
+                                                // straight to the delete: this is the
+                                                // one action that destroys credential
+                                                // bytes.
+                                                @if s.managed_by_config {
+                                                    span .badge .muted title="Provisioned from config; edit it there" { "config" }
+                                                } @else {
+                                                    a .btn .small href={ "/ui/secrets/" (s.id) "/edit#rotate" } {
+                                                        (icons::rotate()) "Rotate"
+                                                    }
+                                                    a .btn .small href={ "/ui/secrets/" (s.id) "/edit" } { "Edit" }
+                                                    form method="post"
+                                                        action={ "/ui/secrets/" (s.id) "/delete" } .inline {
+                                                        input type="hidden" name="csrf_token"
+                                                            value=(csrf::issue_token(&state.keyset, R_SECRET_DELETE, &s.id.to_string(), &op.subject, "", now));
+                                                        button .danger .quiet .small type="submit" { "Delete" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div .empty data-filter-empty hidden {
+                        span .empty-icon aria-hidden="true" { (icons::search()) }
+                        p { "No secrets match your filter." }
                     }
                 }
             }
@@ -3518,8 +4285,18 @@ async fn edit_secret_page(
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
     let now = Utc::now();
+    let db_now = db::db_now(&state.db).await?;
     let secret = editable_secret(&state, id).await?;
     let tags = db::get_tags_for_secret(&state.db, id).await?;
+    let existing_tags = db::list_secret_tags(&state.db).await?;
+    let all_policies = db::list_policies(&state.db).await?;
+    let selecting = policies_selecting_secret(&all_policies, &secret.name, &tags);
+    let active_grants: Vec<db::GrantRow> =
+        db::ui_ext::list_active_grants(&state.db, state.config.limits.replay_window_seconds)
+            .await?
+            .into_iter()
+            .filter(|g| g.secret_name == secret.name && !g.passthrough_ephemeral)
+            .collect();
     let deposit_origin = if !secret.operator_vetted {
         db::client_deposit_origin(&state.db, &secret.name).await?
     } else {
@@ -3544,106 +4321,185 @@ async fn edit_secret_page(
         "",
         now,
     );
+    let delete_token = csrf::issue_token(
+        &state.keyset,
+        R_SECRET_DELETE,
+        &id_str,
+        &op.subject,
+        "",
+        now,
+    );
     Ok(html_page_at(
         "Edit secret",
         "/ui/secrets",
         html! {
-            div .page-head {
-                a .crumb href="/ui/secrets" { "← Stored secrets" }
-                h1 { "Edit secret" }
-                p .lede {
-                    span .code-chip { (secret.name) } " · v" (secret.current_version)
-                    @if !secret.operator_vetted {
-                        " · "
-                        @match &deposit_origin {
-                            Some((client, _)) => { "deposited by " span .mono { (client) } }
-                            None => { "deposited by a client" }
+            div .page-head .page-head-row {
+                div .page-head-text {
+                    a .crumb href="/ui/secrets" { "← Stored secrets" }
+                    h1 { "Edit secret" }
+                    p .lede {
+                        span .code-chip { (secret.name) } " · v" (secret.current_version)
+                        @if !secret.operator_vetted {
+                            " · "
+                            @match &deposit_origin {
+                                Some((client, _)) => { "deposited by " span .mono { (client) } }
+                                None => { "deposited by a client" }
+                            }
                         }
                     }
                 }
-            }
-            div .card {
-                h2 { "Settings" }
-                p .muted {
-                    "Changes apply at once, including to live grants: each use is "
-                    "rechecked against the secret's tier and enabled flag, and brokered "
-                    "calls use the current injection template. Tags decide which "
-                    "tag-scoped policies select this secret. The name cannot be changed, "
-                    "since grants, requests and policies refer to it."
+                div .page-head-actions .mobile-only {
+                    a .btn .small href="#rotate" { (icons::rotate()) "Rotate value" }
                 }
-                form method="post" action={ "/ui/secrets/" (id) } {
-                    input type="hidden" name="csrf_token" value=(settings_token);
-                    div .field-grid {
-                        label {
-                            "Description"
-                            input type="text" name="description" value=(secret.description);
+            }
+            div .edit-grid {
+                div .edit-main {
+                    div .card {
+                        h2 { "Settings" }
+                        p .muted {
+                            "Applies immediately, including to active grants. "
+                            "The name cannot be changed because grants, requests, and policies reference it."
                         }
-                        label {
-                            "Max tier"
-                            span .select-wrap {
-                                select name="max_tier" {
-                                    @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
-                                        option value=(t.as_str()) selected[current_tier == Some(t)] { (t.as_str()) }
+                        form method="post" action={ "/ui/secrets/" (id) } data-injection-form {
+                            input type="hidden" name="csrf_token" value=(settings_token);
+                            div .field-grid-2 {
+                                label .span-2 {
+                                    "Description"
+                                    input type="text" name="description" value=(secret.description);
+                                }
+                                label {
+                                    "Max tier"
+                                    span .select-wrap {
+                                        select name="max_tier" {
+                                            @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
+                                                option value=(t.as_str()) selected[current_tier == Some(t)] { (t.as_str()) }
+                                            }
+                                        }
+                                    }
+                                }
+                                label {
+                                    "Injection kind"
+                                    span .select-wrap {
+                                        select name="injection_kind" {
+                                            @for (value, label) in [("bearer", "bearer"), ("header", "header"), ("basic", "basic-password"), ("aws-sigv4", "aws-sigv4")] {
+                                                option value=(value) selected[kind == value] { (label) }
+                                            }
+                                        }
+                                    }
+                                }
+                                label data-injection-header-wrap {
+                                    span data-injection-header-label { "Header name / basic-auth username / SigV4 access key id" }
+                                    span .sub data-injection-header-sub { "Only for header, basic-password and aws-sigv4." }
+                                    input type="text" name="injection_header" value=(header_field)
+                                        autocapitalize="off" autocorrect="off" spellcheck="false";
+                                }
+                                label data-injection-scope-wrap {
+                                    "SigV4 scope"
+                                    span .sub { "Only for aws-sigv4: region/s3." }
+                                    input type="text" name="injection_scope" value=(scope_field) placeholder="us-east-1/s3"
+                                        autocapitalize="off" autocorrect="off" spellcheck="false";
+                                }
+                                label .span-2 {
+                                    "Tags " span .muted { "(comma/space separated)" }
+                                    input type="text" name="tags" value=(tags.join(", "))
+                                        list="existing-tags"
+                                        autocapitalize="off" autocorrect="off" spellcheck="false";
+                                    @if !existing_tags.is_empty() {
+                                        datalist #existing-tags {
+                                            @for t in &existing_tags { option value=(t) {} }
+                                        }
+                                    }
+                                }
+                            }
+                            label .check {
+                                input type="checkbox" name="enabled" value="on" checked[secret.enabled];
+                                span {
+                                    "Enabled"
+                                    span .sub { "A disabled secret is never released, and its live grants stop working until it is re-enabled." }
+                                }
+                            }
+                            div .actions-bar {
+                                button .primary type="submit" { "Save settings" }
+                                a .btn href="/ui/secrets" { "Cancel" }
+                            }
+                        }
+                    }
+                }
+                aside .edit-side {
+                    div #rotate .card {
+                        h2 { "Rotate value" }
+                        p .muted {
+                            "Stores v" (secret.current_version + 1) " without changing settings. "
+                            "Active grants release the new version on their next use."
+                        }
+                        form method="post" action={ "/ui/secrets/" (id) "/rotate" } {
+                            input type="hidden" name="csrf_token" value=(rotate_token);
+                            label {
+                                "New value"
+                                input type="password" name="secret_value" autocomplete="off" required
+                                    autocapitalize="off" autocorrect="off" spellcheck="false";
+                            }
+                            div .actions-bar {
+                                button .primary type="submit" { (icons::rotate()) "Rotate" }
+                            }
+                        }
+                    }
+                    div .card {
+                        h2 { "In use by" }
+                        p .muted {
+                            b { (active_grants.len()) }
+                            @if active_grants.len() == 1 { " active grant" } @else { " active grants" }
+                            " · "
+                            b { (selecting.len()) }
+                            @if selecting.len() == 1 { " matching policy" } @else { " matching policies" }
+                        }
+                        @if !active_grants.is_empty() {
+                            ul .bullet-list {
+                                @for g in &active_grants {
+                                    li {
+                                        span .mono { (g.client_name) } " · "
+                                        (mechanism_badge(&g.mechanism)) " · expires "
+                                        (relative_expiry(g.not_after, db_now))
                                     }
                                 }
                             }
                         }
-                        label {
-                            "Injection kind"
-                            span .select-wrap {
-                                select name="injection_kind" {
-                                    @for (value, label) in [("bearer", "bearer"), ("header", "header"), ("basic", "basic-password"), ("aws-sigv4", "aws-sigv4")] {
-                                        option value=(value) selected[kind == value] { (label) }
+                        @if !selecting.is_empty() {
+                            ul .bullet-list {
+                                @for p in &selecting {
+                                    li {
+                                        (policy_outcome_badge(&p.outcome)) " "
+                                        span .mono {
+                                            @match &p.client_name {
+                                                Some(c) => { (c) }
+                                                None => { "any" }
+                                            }
+                                        }
+                                        " (" (p.mechanism) ")"
+                                        @match (&p.secret_name, &p.secret_tag) {
+                                            (Some(_), _) => { " · by name" }
+                                            (None, Some(tag)) => { " · tag:" (tag) }
+                                            (None, None) => { " · wildcard" }
+                                        }
+                                        @if !p.managed_by_config {
+                                            " "
+                                            a href={ "/ui/policies/" (p.id) "/edit" } { "edit" }
+                                        }
                                     }
                                 }
                             }
                         }
-                        label {
-                            "Header name / basic-auth username / SigV4 access key id"
-                            span .sub { "Only for header, basic-password and aws-sigv4." }
-                            input type="text" name="injection_header" value=(header_field)
-                                autocapitalize="off" autocorrect="off" spellcheck="false";
-                        }
-                        label {
-                            "SigV4 scope"
-                            span .sub { "Only for aws-sigv4: region/s3." }
-                            input type="text" name="injection_scope" value=(scope_field) placeholder="us-east-1/s3"
-                                autocapitalize="off" autocorrect="off" spellcheck="false";
-                        }
-                        label {
-                            "Tags " span .muted { "(comma/space separated)" }
-                            input type="text" name="tags" value=(tags.join(", "))
-                                autocapitalize="off" autocorrect="off" spellcheck="false";
-                        }
                     }
-                    label .check {
-                        input type="checkbox" name="enabled" value="on" checked[secret.enabled];
-                        span {
-                            "Enabled"
-                            span .sub { "A disabled secret is never released, and its live grants stop working until it is re-enabled." }
+                    div .card .danger-zone {
+                        h2 { "Delete secret" }
+                        p .muted {
+                            "Removes all stored versions and revokes live grants. "
+                            "Opens a confirmation screen first."
                         }
-                    }
-                    div .actions-bar {
-                        button .primary type="submit" { "Save settings" }
-                        a .btn href="/ui/secrets" { "Cancel" }
-                    }
-                }
-            }
-            div .card {
-                h2 { "Rotate value" }
-                p .muted {
-                    "Stores a new version; the settings above are unchanged. Grants "
-                    "release the current version on their next use."
-                }
-                form method="post" action={ "/ui/secrets/" (id) "/rotate" } {
-                    input type="hidden" name="csrf_token" value=(rotate_token);
-                    label {
-                        "New value"
-                        input type="password" name="secret_value" autocomplete="off" required
-                            autocapitalize="off" autocorrect="off" spellcheck="false";
-                    }
-                    div .actions-bar {
-                        button .primary type="submit" { "Rotate" }
+                        form method="post" action={ "/ui/secrets/" (id) "/delete" } {
+                            input type="hidden" name="csrf_token" value=(delete_token);
+                            button .danger type="submit" { "Delete " (secret.name) "…" }
+                        }
                     }
                 }
             }
@@ -4468,6 +5324,88 @@ mod tests {
         assert_eq!(
             past_relative_label(now - Duration::hours(51), now),
             "2d 3h ago"
+        );
+    }
+
+    #[test]
+    fn close_secret_match_surfaces_typos_without_stopword_noise() {
+        assert!(is_close_secret_match(
+            "cloudflare-api-key",
+            "cloudflare-dns-token"
+        ));
+        assert!(is_close_secret_match(
+            "cloudflare-api-key",
+            "cloudflare-tunnel-api"
+        ));
+        // Generic words like `api`, `key`, `ssh` should not pull unrelated secrets
+        // into the "Closest matches" optgroup.
+        assert!(!is_close_secret_match(
+            "cloudflare-api-key",
+            "anthropic-api-key"
+        ));
+        assert!(!is_close_secret_match(
+            "cloudflare-api-key",
+            "aachen-ssh-key"
+        ));
+        assert!(is_close_secret_match("grotten-key", "grotten-ssh-key"));
+    }
+
+    #[test]
+    fn constraints_summary_formats_http_scope() {
+        let raw = serde_json::json!({
+            "origins": [{"scheme": "https", "host": "api.cloudflare.com", "port": null}],
+            "methods": ["GET", "POST"],
+            "path_prefixes": ["/client/v4/zones", "/client/v4/accounts"],
+            "ttl_seconds": 600,
+            "max_uses": 5
+        });
+        assert_eq!(
+            constraints_summary(&raw),
+            "GET, POST · api.cloudflare.com · /client/v4/zones (+1)"
+        );
+        let empty = serde_json::json!({
+            "origins": [],
+            "methods": [],
+            "path_prefixes": [],
+            "ttl_seconds": 300,
+            "max_uses": 1
+        });
+        assert_eq!(constraints_summary(&empty), "");
+    }
+
+    #[tokio::test]
+    async fn app_js_asset_sets_strict_content_and_cache_headers() {
+        use tower::ServiceExt as _;
+
+        let app = Router::new()
+            .route("/ui/assets/app.js", get(app_js_asset))
+            .layer(axum::middleware::from_fn(security_headers));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/assets/app.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+             frame-ancestors 'none'; form-action 'self'"
         );
     }
 }
