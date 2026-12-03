@@ -12,7 +12,9 @@
 //!   (addendum #9).
 
 pub mod csrf;
+mod icons;
 mod policy_store;
+mod style;
 
 use crate::authn::human::{authenticate_human, Operator};
 use crate::crypto::{AadContext, SecretBytes, EPHEMERAL_KEK_ID};
@@ -124,14 +126,23 @@ impl From<anyhow::Error> for UiError {
 
 impl IntoResponse for UiError {
     fn into_response(self) -> Response {
+        let code = self.status.as_u16();
         let page = layout(
             "Error",
             html! {
-                (page_head("Something went wrong", html! { "The action was not carried out." }))
-                div .callout .callout-danger {
-                    p { (self.msg) }
+                div .error-shell {
+                    (page_head("Something went wrong", html! {
+                        span .badge .badge-danger { (code) }
+                        " The action was not carried out."
+                    }))
+                    div .callout .callout-danger {
+                        span .callout-icon { (icons::alert_circle()) }
+                        div .callout-body {
+                            p { (self.msg) }
+                        }
+                    }
+                    p { a .btn-link href="/ui/requests" { "← Back to pending requests" } }
                 }
-                p { a .btn-link href="/ui/requests" { "← Back to pending requests" } }
             },
         );
         (self.status, Html(page.into_string())).into_response()
@@ -191,675 +202,18 @@ fn check_post(
 // ---------------------------------------------------------------------------
 // Layout & shared rendering
 
-/// Stylesheet for every UI page.
-///
-/// Inlined deliberately: the CSP is `default-src 'none'; style-src
-/// 'unsafe-inline'`, so there is no stylesheet to fetch and no script at all.
-/// Everything responsive here is therefore pure CSS — nav wraps rather than
-/// collapsing behind a JS toggle, and wide tables restyle into stacked cards
-/// via `data-label` rather than being scrolled by a script.
-const STYLE: &str = r#"
-*, *::before, *::after { box-sizing: border-box; }
-
-:root {
-  color-scheme: light dark;
-  --bg: #f5f6f8;
-  --bg-accent: #eef1f6;
-  --surface: #ffffff;
-  --surface-2: #f3f5f8;
-  --border: #dde1e7;
-  --border-strong: #c3cad3;
-  --text: #14181f;
-  --text-muted: #59626f;
-  --accent: #3a54c9;
-  --accent-hover: #2f45a8;
-  --accent-soft: #eaeeff;
-  --on-accent: #ffffff;
-  --ok: #17784a;
-  --ok-bg: #eaf7f0;
-  --ok-border: #a9ddc2;
-  --warn: #8f5108;
-  --warn-bg: #fdf4e6;
-  --warn-border: #ecc98f;
-  --danger: #b32626;
-  --danger-bg: #fdeded;
-  --danger-border: #eeb3b3;
-  --radius: 14px;
-  --radius-sm: 9px;
-  --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 4px 14px rgba(16, 24, 40, .05);
-  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0e1116;
-    --bg-accent: #141922;
-    --surface: #171c25;
-    --surface-2: #1e2530;
-    --border: #2a323f;
-    --border-strong: #3a4553;
-    --text: #e7ebf1;
-    --text-muted: #9aa5b4;
-    --accent: #8ea4ff;
-    --accent-hover: #a8b9ff;
-    --accent-soft: #1d2540;
-    --on-accent: #0e1116;
-    --ok: #5fd39b;
-    --ok-bg: #12261d;
-    --ok-border: #2c5c44;
-    --warn: #e8b464;
-    --warn-bg: #2a2114;
-    --warn-border: #5e4926;
-    --danger: #f08a8a;
-    --danger-bg: #2c1719;
-    --danger-border: #5e2f32;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .3);
-  }
-}
-
-html { -webkit-text-size-adjust: 100%; }
-
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 16px;
-  line-height: 1.55;
-  overflow-wrap: break-word;
-}
-
-/* ---- header / nav ---- */
-
-.topbar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
-.topbar-inner {
-  max-width: 72rem;
-  margin: 0 auto;
-  padding: 0.6rem 1rem;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1rem;
-}
-
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.55rem;
-  font-weight: 700;
-  font-size: 1.05rem;
-  letter-spacing: -0.01em;
-  color: var(--text);
-  text-decoration: none;
-  flex: 0 0 auto;
-}
-
-.brand-mark {
-  width: 1.85rem;
-  height: 1.85rem;
-  border-radius: 8px;
-  background: linear-gradient(140deg, var(--accent), #7b5cf0);
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.95rem;
-  font-weight: 800;
-}
-
-nav.sections {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem;
-  margin-left: auto;
-}
-
-nav.sections a {
-  display: inline-block;
-  padding: 0.5rem 0.75rem;
-  border-radius: 999px;
-  color: var(--text-muted);
-  text-decoration: none;
-  font-size: 0.95rem;
-  font-weight: 500;
-  min-height: 2.5rem;
-  line-height: 1.5rem;
-}
-
-nav.sections a:hover, nav.sections a:focus-visible {
-  background: var(--surface-2);
-  color: var(--text);
-}
-
-nav.sections a[aria-current="page"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 650;
-}
-
-/* On a phone the nav wraps to a second row. Two rows of sticky chrome would
-   eat ~17% of the viewport on every page, so below this width the header
-   scrolls away with the content instead. */
-@media (max-width: 560px) {
-  .topbar { position: static; }
-  .topbar-inner { padding: 0.5rem 0.9rem; gap: 0.35rem 0.5rem; }
-  nav.sections { margin-left: 0; width: 100%; }
-  nav.sections a { padding: 0.4rem 0.6rem; font-size: 0.9rem; min-height: 2.25rem; }
-}
-
-/* ---- page frame ---- */
-
-main {
-  max-width: 72rem;
-  margin: 0 auto;
-  padding: 1.5rem 1rem 4rem;
-}
-
-h1 {
-  font-size: clamp(1.45rem, 1.15rem + 1.4vw, 2rem);
-  line-height: 1.2;
-  letter-spacing: -0.02em;
-  margin: 0 0 0.35rem;
-}
-
-h2 {
-  font-size: 1.15rem;
-  letter-spacing: -0.01em;
-  margin: 0 0 0.75rem;
-}
-
-h3 {
-  font-size: 0.85rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-  margin: 1rem 0 0.35rem;
-}
-
-p { margin: 0 0 0.75rem; }
-.lede { color: var(--text-muted); max-width: 60ch; }
-.muted { color: var(--text-muted); }
-.mono { font-family: var(--mono); font-size: 0.92em; }
-
-a { color: var(--accent); text-underline-offset: 2px; }
-
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
-
-.page-head { margin-bottom: 1.25rem; }
-
-/* ---- cards & callouts ---- */
-
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 1.1rem;
-  margin: 0 0 1.25rem;
-}
-
-.card > :last-child { margin-bottom: 0; }
-
-.callout {
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  padding: 0.85rem 1rem;
-  margin: 0 0 1.25rem;
-}
-
-.callout > :last-child { margin-bottom: 0; }
-.callout-attention { border-color: var(--warn-border); border-left-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
-.callout-attention a { color: inherit; }
-.callout-calm { border-color: var(--ok-border); border-left-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
-.callout-danger { border-color: var(--danger-border); border-left-color: var(--danger); background: var(--danger-bg); color: var(--danger); }
-
-.grant-block {
-  border: 1px solid var(--ok-border);
-  border-top: 4px solid var(--ok);
-  background: var(--surface);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 1.1rem;
-  margin: 0 0 1.25rem;
-}
-
-.context-block {
-  border: 1px dashed var(--warn-border);
-  border-top: 4px solid var(--warn);
-  background: var(--surface);
-  border-radius: var(--radius);
-  padding: 1.1rem;
-  margin: 0 0 1.25rem;
-}
-
-.grant-block > :last-child, .context-block > :last-child { margin-bottom: 0; }
-
-.caveat { color: var(--warn); font-weight: 600; }
-.callout-danger .caveat, .callout-attention .caveat { color: inherit; }
-
-.block-label {
-  display: block;
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  font-weight: 700;
-  color: var(--text-muted);
-  margin-bottom: 0.2rem;
-}
-
-/* ---- stat grid (overview) ---- */
-
-.stats {
-  display: grid;
-  /* min(…, 100%) so the track can shrink below its ideal width instead of
-     overflowing on a narrow phone or at a large text size. */
-  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
-  gap: 0.85rem;
-  margin: 0 0 1.5rem;
-  padding: 0;
-  list-style: none;
-}
-
-.stat {
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 1rem;
-  text-decoration: none;
-  color: inherit;
-}
-
-.stat:hover, .stat:focus-visible { border-color: var(--accent); }
-.stat-name { font-weight: 650; font-size: 0.95rem; color: var(--accent); }
-.stat-value { font-size: 1.4rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
-.stat-alert .stat-value { color: var(--warn); }
-
-/* ---- badges ---- */
-
-.badge {
-  display: inline-block;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  font-size: 0.78rem;
-  font-weight: 650;
-  line-height: 1.45;
-  white-space: nowrap;
-}
-
-.badge-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
-.badge-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
-.badge-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
-.badge-accent { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-
-/* ---- tables ---- */
-
-.table-wrap {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  overflow-x: auto;
-  margin: 0 0 1.25rem;
-}
-
-table { border-collapse: collapse; width: 100%; }
-
-th, td {
-  padding: 0.65rem 0.9rem;
-  text-align: left;
-  vertical-align: top;
-  border-bottom: 1px solid var(--border);
-}
-
-thead th {
-  background: var(--surface-2);
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-tbody tr:last-child td { border-bottom: 0; }
-tbody tr:hover td { background: var(--bg-accent); }
-td.numeric, th.numeric { font-variant-numeric: tabular-nums; }
-td .row-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-
-/* Key/value tables inside the grant block. */
-.kv { width: 100%; }
-.kv th {
-  width: 13rem;
-  background: transparent;
-  font-weight: 600;
-  color: var(--text-muted);
-  font-size: 0.9rem;
-}
-.kv tr:last-child th, .kv tr:last-child td { border-bottom: 0; }
-
-@media (max-width: 720px) {
-  .kv th, .kv td { display: block; width: auto; border-bottom: 0; padding: 0.15rem 0; }
-  .kv th { padding-top: 0.6rem; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
-  .kv tr { display: block; border-bottom: 1px solid var(--border); padding-bottom: 0.55rem; }
-  .kv tr:last-child { border-bottom: 0; }
-  .kv { border-collapse: separate; }
-}
-
-/* Wide record tables restyle into one card per row on narrow screens. */
-@media (max-width: 800px) {
-  .stack-wrap { border: 0; background: transparent; box-shadow: none; overflow: visible; }
-  .stack thead { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-  .stack, .stack tbody, .stack tr, .stack td { display: block; }
-  .stack tr {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow);
-    margin-bottom: 0.85rem;
-    padding: 0.25rem 0.15rem;
-  }
-  .stack tbody tr:hover td { background: transparent; }
-  .stack td {
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem 1rem;
-    align-items: baseline;
-    justify-content: space-between;
-    padding: 0.5rem 0.85rem;
-  }
-  .stack td::before {
-    content: attr(data-label);
-    flex: 0 0 auto;
-    font-size: 0.75rem;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    font-weight: 700;
-    color: var(--text-muted);
-  }
-  .stack td:last-child { border-bottom: 0; }
-  .stack td.actions { justify-content: flex-start; }
-  .stack td.actions::before { content: none; }
-  .stack td > * { min-width: 0; }
-}
-
-/* ---- forms ---- */
-
-form { margin: 0; }
-form.inline { display: inline-block; }
-
-fieldset {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 0.9rem 1rem 1rem;
-  margin: 0 0 1rem;
-  min-width: 0;
-}
-
-legend {
-  padding: 0 0.4rem;
-  font-size: 0.85rem;
-  font-weight: 650;
-  color: var(--text-muted);
-}
-
-label {
-  display: block;
-  margin: 0 0 0.85rem;
-  font-size: 0.92rem;
-  font-weight: 550;
-}
-
-label > .muted { font-weight: 400; }
-
-.field-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
-  gap: 0 1rem;
-}
-
-input[type="text"], input[type="number"], input[type="password"],
-input[type="datetime-local"], select, textarea {
-  display: block;
-  width: 100%;
-  margin-top: 0.3rem;
-  padding: 0.6rem 0.7rem;
-  min-height: 2.75rem;
-  font: inherit;
-  font-size: 1rem; /* keeps iOS from zooming on focus */
-  color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-}
-
-textarea { min-height: 5.5rem; resize: vertical; font-family: var(--mono); font-size: 0.95rem; }
-
-input:focus, select:focus, textarea:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-color: var(--accent);
-}
-
-label.check {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.6rem;
-  font-weight: 400;
-  line-height: 1.45;
-}
-
-label.check input[type="checkbox"] {
-  width: 1.15rem;
-  height: 1.15rem;
-  margin: 0.2rem 0 0;
-  flex: 0 0 auto;
-  accent-color: var(--accent);
-}
-
-.actions-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.6rem;
-  align-items: center;
-  margin-top: 0.5rem;
-}
-
-button, .btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.4rem;
-  min-height: 2.75rem;
-  padding: 0.55rem 1.1rem;
-  font: inherit;
-  font-weight: 600;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  cursor: pointer;
-  text-decoration: none;
-}
-
-button:hover, .btn:hover { border-color: var(--accent); color: var(--accent); }
-
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--on-accent); }
-
-button.danger { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
-button.danger:hover { border-color: var(--danger); color: var(--danger); }
-
-/* A row's Delete is rarely used and leads to a confirmation step, so it
-   should not shout as loud as the action the page exists for. */
-button.danger.quiet { background: transparent; border-color: var(--border); }
-
-button.small, .btn.small { min-height: 2.25rem; padding: 0.3rem 0.8rem; font-size: 0.88rem; }
-
-.btn-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2.25rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-.btn-link:hover { text-decoration: underline; }
-
-/* ---- disclosure ----
-   Rarely used controls and long explanations live behind <details>, which
-   needs no script: the CSP allows none. */
-
-details { margin: 0 0 1rem; }
-details > :last-child { margin-bottom: 0; }
-
-summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: var(--accent);
-  min-height: 2.25rem;
-  padding: 0.35rem 0;
-}
-
-details[open] > summary { margin-bottom: 0.5rem; }
-details.more > summary { color: var(--text-muted); font-size: 0.92rem; font-weight: 550; }
-details.more > summary:hover { color: var(--text); }
-
-details.panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 0 1.1rem;
-  margin: 0 0 1.25rem;
-}
-details.panel > summary { font-size: 1.05rem; padding: 0.8rem 0; }
-details.panel[open] { padding-bottom: 1.1rem; }
-
-.kv details, fieldset > details:last-child { margin: 0.2rem 0 0; }
-
-.sub { display: block; font-size: 0.87rem; color: var(--text-muted); font-weight: 400; }
-.badges { display: flex; flex-wrap: wrap; gap: 0.3rem; }
-.reason { font-size: 1.05rem; }
-
-/* ---- misc ---- */
-
-pre {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 0.7rem 0.8rem;
-  margin: 0 0 0.75rem;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: var(--mono);
-  font-size: 0.88rem;
-}
-
-.empty {
-  text-align: center;
-  padding: 2.25rem 1rem;
-  color: var(--text-muted);
-  background: var(--surface);
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius);
-  margin: 0 0 1.25rem;
-}
-
-.empty p { margin: 0; }
-
-.list-plain { list-style: none; margin: 0; padding: 0; }
-.list-plain li + li { margin-top: 0.15rem; }
-
-/* ---- filter tabs & pagination ---- */
-
-nav.tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  margin: 0 0 1.1rem;
-}
-
-nav.tabs a {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.35rem 0.85rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-muted);
-  text-decoration: none;
-  font-size: 0.9rem;
-  font-weight: 550;
-  min-height: 2.25rem;
-}
-
-nav.tabs a:hover, nav.tabs a:focus-visible {
-  border-color: var(--accent);
-  color: var(--text);
-}
-
-nav.tabs a[aria-current="page"] {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-  font-weight: 650;
-}
-
-.pager {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
-  margin: 0 0 1.25rem;
-}
-
-.pager-links {
-  display: flex;
-  gap: 0.5rem;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  a, button, .btn, .stat { transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
-}
-"#;
-
 fn layout(title: &str, body: Markup) -> Markup {
     layout_at(title, None, body)
 }
 
 /// `current` is the nav href to mark as the active section (`aria-current`).
 fn layout_at(title: &str, current: Option<&str>, body: Markup) -> Markup {
-    const SECTIONS: [(&str, &str); 5] = [
-        ("/", "Overview"),
-        ("/ui/requests", "Requests"),
-        ("/ui/grants", "Grants"),
-        ("/ui/policies", "Policies"),
-        ("/ui/secrets", "Secrets"),
+    let sections: [(&str, &str, icons::Icon); 5] = [
+        ("/", "Overview", icons::nav_overview()),
+        ("/ui/requests", "Requests", icons::nav_requests()),
+        ("/ui/grants", "Grants", icons::nav_grants()),
+        ("/ui/policies", "Policies", icons::nav_policies()),
+        ("/ui/secrets", "Secrets", icons::nav_secrets()),
     ];
     html! {
         (DOCTYPE)
@@ -869,20 +223,23 @@ fn layout_at(title: &str, current: Option<&str>, body: Markup) -> Markup {
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
                 title { (title) " — Keychute" }
-                style { (maud::PreEscaped(STYLE)) }
+                style { (maud::PreEscaped(style::STYLE)) }
             }
             body {
                 header .topbar {
                     div .topbar-inner {
                         a .brand href="/" {
-                            span .brand-mark aria-hidden="true" { "K" }
+                            span .brand-mark aria-hidden="true" { (icons::brand_mark()) }
                             span { "Keychute" }
                         }
                         nav .sections aria-label="Sections" {
-                            @for (href, label) in SECTIONS {
+                            @for (href, label, icon) in sections {
                                 a href=(href) aria-current=[
                                     (current == Some(href)).then_some("page")
-                                ] { (label) }
+                                ] {
+                                    (icon)
+                                    span { (label) }
+                                }
                             }
                         }
                     }
@@ -987,7 +344,12 @@ fn page_head(title: &str, lede: Markup) -> Markup {
 }
 
 fn empty_state(msg: &str) -> Markup {
-    html! { div .empty { p { (msg) } } }
+    html! {
+        div .empty {
+            span .empty-icon aria-hidden="true" { (icons::empty_tray()) }
+            p { (msg) }
+        }
+    }
 }
 
 fn age_label(created_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -1071,70 +433,81 @@ fn grant_block(mechanism: Mechanism, constraints: &Constraints, secret_line: Mar
     let show_scope = |empty: bool| !empty || mechanism == Mechanism::Brokered;
     html! {
         section .grant-block {
-            span .block-label { "What the server will enforce" }
-            h2 { "What you are approving" }
-            table .kv {
-                tr { th { "Secret" } td { (secret_line) } }
-                tr { th { "Mechanism" }
-                    td { (mechanism_badge(mechanism.as_str())) " " span .muted { (tier.human_label()) } }
+            div .block-head {
+                span .block-head-icon aria-hidden="true" { (icons::shield_check()) }
+                div .block-head-text {
+                    span .block-label { "What the server will enforce" }
+                    h2 { "What you are approving" }
                 }
-                @if show_scope(constraints.origins.is_empty()) {
-                    tr { th { "Origins" }
-                        td {
-                            @if constraints.origins.is_empty() { span .muted { "(none)" } }
-                            @else {
-                                ul .list-plain {
-                                    @for o in &constraints.origins { li .mono { (o.to_display()) } }
-                                }
-                            }
-                        }
+            }
+            div .block-body {
+                table .kv {
+                    tr { th { "Secret" } td { (secret_line) } }
+                    tr { th { "Mechanism" }
+                        td { (mechanism_badge(mechanism.as_str())) " " span .muted { (tier.human_label()) } }
                     }
-                }
-                @if show_scope(constraints.methods.is_empty()) {
-                    tr { th { "Methods" }
-                        td {
-                            @if constraints.methods.is_empty() { span .muted { "(none)" } }
-                            @else { span .mono { (constraints.methods.join(", ")) } }
-                        }
-                    }
-                }
-                @if show_scope(constraints.path_prefixes.is_empty()) {
-                    tr { th { "Path prefixes" }
-                        td {
-                            @if constraints.path_prefixes.is_empty() { span .muted { "(none)" } }
-                            @else {
-                                ul .list-plain {
-                                    @for p in &constraints.path_prefixes { li .mono { (p) } }
-                                }
-                                // Stored canonical (`api/requests.rs` canonicalizes
-                                // every submitted prefix), and the proxy matches the
-                                // canonicalized request path against these. Say so:
-                                // a client is free to display `/users/%7Ealice`
-                                // while the path actually sent is `/users/~alice`,
-                                // and the line below is the one that decides.
-                                details .more {
-                                    summary { "How paths are matched" }
-                                    p .muted {
-                                        "Canonical form: percent-escapes are decoded once. "
-                                        "The request is matched and forwarded using these "
-                                        "paths, whatever spelling the client shows below."
+                    @if show_scope(constraints.origins.is_empty()) {
+                        tr { th { "Origins" }
+                            td {
+                                @if constraints.origins.is_empty() { span .muted { "(none)" } }
+                                @else {
+                                    ul .list-plain {
+                                        @for o in &constraints.origins {
+                                            li { span .code-chip { (o.to_display()) } }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                tr { th { "Lasts" }
-                    td {
-                        span title={ (constraints.ttl_seconds) " seconds" } {
-                            (duration_label(constraints.ttl_seconds))
+                    @if show_scope(constraints.methods.is_empty()) {
+                        tr { th { "Methods" }
+                            td {
+                                @if constraints.methods.is_empty() { span .muted { "(none)" } }
+                                @else { span .code-chip { (constraints.methods.join(", ")) } }
+                            }
                         }
-                        " · "
-                        @match constraints.max_uses {
-                            Some(n) => { "at most " (n) @if n == 1 { " use" } @else { " uses" } }
-                            None => {
-                                @if mechanism.is_releasing() { "1 use (releasing default)" }
-                                @else { "unlimited uses within TTL" }
+                    }
+                    @if show_scope(constraints.path_prefixes.is_empty()) {
+                        tr { th { "Path prefixes" }
+                            td {
+                                @if constraints.path_prefixes.is_empty() { span .muted { "(none)" } }
+                                @else {
+                                    ul .list-plain {
+                                        @for p in &constraints.path_prefixes {
+                                            li { span .code-chip { (p) } }
+                                        }
+                                    }
+                                    // Stored canonical (`api/requests.rs` canonicalizes
+                                    // every submitted prefix), and the proxy matches the
+                                    // canonicalized request path against these. Say so:
+                                    // a client is free to display `/users/%7Ealice`
+                                    // while the path actually sent is `/users/~alice`,
+                                    // and the line below is the one that decides.
+                                    details .more {
+                                        summary { "How paths are matched" }
+                                        p .muted {
+                                            "Canonical form: percent-escapes are decoded once. "
+                                            "The request is matched and forwarded using these "
+                                            "paths, whatever spelling the client shows below."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tr { th { "Lasts" }
+                        td .numeric {
+                            b title={ (constraints.ttl_seconds) " seconds" } {
+                                (duration_label(constraints.ttl_seconds))
+                            }
+                            " · "
+                            @match constraints.max_uses {
+                                Some(n) => { "at most " (n) @if n == 1 { " use" } @else { " uses" } }
+                                None => {
+                                    @if mechanism.is_releasing() { "1 use (releasing default)" }
+                                    @else { "unlimited uses within TTL" }
+                                }
                             }
                         }
                     }
@@ -1168,63 +541,79 @@ fn claimed_ssh_target(structured: Option<&serde_json::Value>) -> Option<&str> {
 fn context_block(context: Option<&RequestContext>, mechanism: Mechanism) -> Markup {
     html! {
         section .context-block {
-            span .block-label { "What the client claims" }
-            p .muted {
-                "Unchecked: an agent under prompt injection can write anything here, "
-                "and none of it changes what the server enforces."
-            }
-            @if mechanism == Mechanism::CliRead {
-                p .caveat {
-                    "Tier-2 caveat: this is tagged as coming from the keychute CLI, "
-                    "but the reason above is the agent's own words — and the agent can "
-                    "read the released secret from stdout."
+            div .block-head {
+                span .block-head-icon aria-hidden="true" { (icons::alert_triangle()) }
+                div .block-head-text {
+                    span .block-label { "What the client claims" }
+                    p .muted {
+                        "Unchecked: an agent under prompt injection can write anything here, "
+                        "and none of it changes what the server enforces."
+                    }
                 }
             }
-            @match context {
-                Some(ctx) => {
-                    h3 { "Reason" }
-                    @if ctx.reason.is_empty() { p .muted { "(no reason given)" } }
-                    @else { p .reason { (ctx.reason) } }
-                    // Brokered only. The caveat below describes what a BROKERED
-                    // grant constrains — an origin, a method, a canonical path,
-                    // and a query string forwarded as written. No other
-                    // mechanism has any of that, and `target` is a key any
-                    // client can put in its own context: on a cli-read or
-                    // autofill request this block would have told the operator
-                    // the server enforces protections that do not exist there,
-                    // on the strength of a string the client chose. The value
-                    // still renders below with the rest of the structured
-                    // context, as one more thing the client claims.
-                    @if let Some(target) = claimed_target(ctx.structured.as_ref())
-                        .filter(|_| mechanism == Mechanism::Brokered) {
-                        h3 { "Target claimed by the client" }
-                        p .mono { (target) }
-                        p .caveat {
-                            "A claim, not a constraint: only the origin, method and path "
-                            "above are enforced. A query string is forwarded as written."
+            div .block-body {
+                @if mechanism == Mechanism::CliRead {
+                    p .caveat-note {
+                        (icons::alert_triangle())
+                        span {
+                            "Tier-2 caveat: this is tagged as coming from the keychute CLI, "
+                            "but the reason below is the agent's own words — and the agent can "
+                            "read the released secret from stdout."
                         }
                     }
-                    @if let Some(ssh_target) = claimed_ssh_target(ctx.structured.as_ref())
-                        .filter(|_| mechanism == Mechanism::CliRead) {
-                        h3 { "SSH session claimed by the client" }
-                        p .mono { (ssh_target) }
-                        p .caveat {
-                            "A claim, not a constraint: tier-2 cli-read releases the SSH key once to "
-                            "the client container, where keychute ssh loads it into an ephemeral local "
-                            "ssh-agent without writing it to stdout or disk."
+                }
+                @match context {
+                    Some(ctx) => {
+                        h3 { "Reason" }
+                        @if ctx.reason.is_empty() { p .muted { "(no reason given)" } }
+                        @else { div .reason-box { (ctx.reason) } }
+                        // Brokered only. The caveat below describes what a BROKERED
+                        // grant constrains — an origin, a method, a canonical path,
+                        // and a query string forwarded as written. No other
+                        // mechanism has any of that, and `target` is a key any
+                        // client can put in its own context: on a cli-read or
+                        // autofill request this block would have told the operator
+                        // the server enforces protections that do not exist there,
+                        // on the strength of a string the client chose. The value
+                        // still renders below with the rest of the structured
+                        // context, as one more thing the client claims.
+                        @if let Some(target) = claimed_target(ctx.structured.as_ref())
+                            .filter(|_| mechanism == Mechanism::Brokered) {
+                            h3 { "Target claimed by the client" }
+                            p .code-well { (target) }
+                            p .caveat-note {
+                                (icons::alert_triangle())
+                                span {
+                                    "A claim, not a constraint: only the origin, method and path "
+                                    "above are enforced. A query string is forwarded as written."
+                                }
+                            }
                         }
-                    }
-                    @if let Some(structured) = &ctx.structured {
-                        details .more {
-                            summary { "Structured context" }
-                            pre {
-                                (serde_json::to_string_pretty(structured)
-                                    .unwrap_or_else(|_| "(unrenderable)".to_owned()))
+                        @if let Some(ssh_target) = claimed_ssh_target(ctx.structured.as_ref())
+                            .filter(|_| mechanism == Mechanism::CliRead) {
+                            h3 { "SSH session claimed by the client" }
+                            p .code-well { (ssh_target) }
+                            p .caveat-note {
+                                (icons::alert_triangle())
+                                span {
+                                    "A claim, not a constraint: tier-2 cli-read releases the SSH key once to "
+                                    "the client container, where keychute ssh loads it into an ephemeral local "
+                                    "ssh-agent without writing it to stdout or disk."
+                                }
+                            }
+                        }
+                        @if let Some(structured) = &ctx.structured {
+                            details .more {
+                                summary { "Structured context" }
+                                pre {
+                                    (serde_json::to_string_pretty(structured)
+                                        .unwrap_or_else(|_| "(unrenderable)".to_owned()))
+                                }
                             }
                         }
                     }
+                    None => { p .muted { "(no context available)" } }
                 }
-                None => { p .muted { "(no context available)" } }
             }
         }
     }
@@ -1293,23 +682,32 @@ async fn overview_page(
         "Overview",
         "/",
         html! {
-            div .page-head { h1 { "Overview" } }
+            (page_head("Overview", html! {
+                "Credential approvals, active grants, and vault configuration."
+            }))
 
             @if pending > 0 {
-                div .callout .callout-attention {
-                    p {
-                        b {
-                            (pending)
-                            @if pending == 1 { " request is" } @else { " requests are" }
-                            " waiting for your decision."
+                div .callout .callout-attention .status-banner {
+                    span .callout-icon aria-hidden="true" { (icons::alert_triangle()) }
+                    div .callout-body {
+                        p {
+                            b {
+                                (pending)
+                                @if pending == 1 { " request is" } @else { " requests are" }
+                                " waiting for your decision."
+                            }
                         }
-                        " "
-                        a href="/ui/requests" { "Review now" }
+                        a .btn .small .status-cta href="/ui/requests" {
+                            "Review now" (icons::arrow_right())
+                        }
                     }
                 }
             } @else {
-                div .callout .callout-calm {
-                    p { "Nothing is waiting for your decision." }
+                div .callout .callout-calm .status-banner {
+                    span .callout-icon aria-hidden="true" { (icons::shield_check()) }
+                    div .callout-body {
+                        p { "Nothing is waiting for your decision." }
+                    }
                 }
             }
 
@@ -1318,30 +716,57 @@ async fn overview_page(
             ul .stats {
                 li {
                     a .stat .stat-alert[pending > 0] href="/ui/requests" {
-                        span .stat-name { "Requests" }
-                        span .stat-value { (pending) " pending" }
+                        div .stat-top {
+                            span .stat-icon aria-hidden="true" { (icons::nav_requests()) }
+                            span .stat-arrow aria-hidden="true" { (icons::arrow_right()) }
+                        }
+                        div .stat-meta {
+                            span .stat-name { "Requests" }
+                            span .stat-value { (pending) " pending" }
+                        }
                     }
                 }
                 li {
                     a .stat href="/ui/grants" {
-                        span .stat-name { "Grants" }
-                        span .stat-value { (grants) " active" }
+                        div .stat-top {
+                            span .stat-icon aria-hidden="true" { (icons::nav_grants()) }
+                            span .stat-arrow aria-hidden="true" { (icons::arrow_right()) }
+                        }
+                        div .stat-meta {
+                            span .stat-name { "Grants" }
+                            span .stat-value { (grants) " active" }
+                        }
                     }
                 }
                 li {
                     a .stat href="/ui/policies" {
-                        span .stat-name { "Policies" }
-                        span .stat-value { (policies) }
+                        div .stat-top {
+                            span .stat-icon aria-hidden="true" { (icons::nav_policies()) }
+                            span .stat-arrow aria-hidden="true" { (icons::arrow_right()) }
+                        }
+                        div .stat-meta {
+                            span .stat-name { "Policies" }
+                            span .stat-value { (policies) }
+                        }
                     }
                 }
                 li {
                     a .stat href="/ui/secrets" {
-                        span .stat-name { "Secrets" }
-                        span .stat-value { (secrets) " stored" }
+                        div .stat-top {
+                            span .stat-icon aria-hidden="true" { (icons::nav_secrets()) }
+                            span .stat-arrow aria-hidden="true" { (icons::arrow_right()) }
+                        }
+                        div .stat-meta {
+                            span .stat-name { "Secrets" }
+                            span .stat-value { (secrets) " stored" }
+                        }
                     }
                 }
             }
-            p .muted { "Signed in as " span .mono { (op.subject) } "." }
+            div .operator-foot {
+                (icons::user())
+                span { "Signed in as " span .code-chip { (op.subject) } "." }
+            }
         },
     ))
 }
@@ -1462,7 +887,9 @@ async fn requests_page(
                 "Pending requests",
                 "/ui/requests",
                 html! {
-                    div .page-head { h1 { "Pending requests" } }
+                    (page_head("Pending requests", html! {
+                        "Access requests awaiting your approval or denial."
+                    }))
                     (requests_tabs(view))
                     @if rows.is_empty() { (empty_state("No pending requests.")) }
                     @else {
@@ -1471,18 +898,18 @@ async fn requests_page(
                                 thead {
                                     tr {
                                         th { "Client" } th { "Secret" } th { "Mechanism" }
-                                        th .numeric { "Age" } th { span .muted { "Action" } }
+                                        th .numeric { "Age" } th .actions { "Action" }
                                     }
                                 }
                                 tbody {
                                     @for r in &rows {
                                         tr {
                                             td data-label="Client" { b { (r.client_name) } }
-                                            td data-label="Secret" { span .mono { (r.secret_name) } }
+                                            td data-label="Secret" { span .code-chip { (r.secret_name) } }
                                             td data-label="Mechanism" { (mechanism_badge(&r.mechanism)) }
                                             td .numeric data-label="Age" { (age_label(r.created_at, now)) }
                                             td .actions data-label="" {
-                                                a .btn .small href={ "/ui/requests/" (r.id) } { "Review" }
+                                                a .btn .primary .small href={ "/ui/requests/" (r.id) } { "Review" }
                                             }
                                         }
                                     }
@@ -1539,7 +966,7 @@ async fn requests_page(
                                     tr {
                                         th { "Client" } th { "Secret" } th { "Mechanism" }
                                         th { "Outcome" } th { "Resolved" }
-                                        th { span .muted { "Action" } }
+                                        th .actions { "Action" }
                                     }
                                 }
                                 tbody {
@@ -1550,7 +977,7 @@ async fn requests_page(
                                         tr {
                                             td data-label="Client" { b { (r.client_name) } }
                                             td data-label="Secret" {
-                                                span .mono { (released) }
+                                                span .code-chip { (released) }
                                                 @if released != r.secret_name {
                                                     span .sub {
                                                         "requested " span .mono { (r.secret_name) }
@@ -1686,7 +1113,7 @@ async fn render_request_detail(
         let secret_line = html! {
             @match &secret {
                 Some(s) => {
-                    span .mono { (s.name) } " "
+                    span .code-chip { (s.name) } " "
                     span .muted {
                         "(stored, version " (s.current_version)
                         ", max tier: "
@@ -1694,7 +1121,7 @@ async fn render_request_detail(
                         ")"
                     }
                 }
-                None => { span .mono { (released) } }
+                None => { span .code-chip { (released) } }
             }
             @if substituted {
                 " "
@@ -1708,6 +1135,7 @@ async fn render_request_detail(
             "/ui/requests",
             html! {
                 div .page-head {
+                    a .crumb href="/ui/requests?state=past" { "← Past requests" }
                     h1 { "Request from " (row.client_name) }
                     p .lede {
                         (request_state_badge(label))
@@ -1728,9 +1156,9 @@ async fn render_request_detail(
                             tr { th { "Resolved by" } td { (by) } }
                         }
                         @if let Some(at) = row.resolved_at {
-                            tr { th { "Resolved at" } td { (at.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                            tr { th { "Resolved at" } td .numeric { (at.format("%Y-%m-%d %H:%M:%S UTC")) } }
                         } @else if label == "expired" {
-                            tr { th { "Expired at" } td { (row.expires_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
+                            tr { th { "Expired at" } td .numeric { (row.expires_at.format("%Y-%m-%d %H:%M:%S UTC")) } }
                         }
                         @if let Some(reason) = &row.deny_reason {
                             tr { th { "Deny reason" } td { (reason) } }
@@ -1739,12 +1167,13 @@ async fn render_request_detail(
                 }
                 (grant_block(mechanism, &constraints, secret_line))
                 (context_block(context.as_ref(), mechanism))
-                p {
+                div .foot-actions {
                     a .btn-link href=(new_policy_href(&row.client_name, &released, mechanism, &constraints)) {
+                        (icons::plus())
                         "Create a policy for requests like this"
                     }
+                    a .btn-link href="/ui/requests?state=past" { "← Back to past requests" }
                 }
-                p { a .btn-link href="/ui/requests?state=past" { "← Back to past requests" } }
             },
         ));
     }
@@ -1754,16 +1183,20 @@ async fn render_request_detail(
             "/ui/requests",
             html! {
                 div .page-head {
+                    a .crumb href="/ui/requests" { "← Pending requests" }
                     h1 { "Request no longer approvable" }
-                    p .lede .mono { (row.id) }
+                    p .lede { span .code-chip { (row.id) } }
                 }
                 div .callout .callout-danger {
-                    p {
-                        "The standing policy this request matched has "
-                        b { "expired" }
-                        ", so any grant issued now would already be past its cap. "
-                        "This request can no longer be approved and must be re-submitted \
-                         by the client."
+                    span .callout-icon aria-hidden="true" { (icons::alert_circle()) }
+                    div .callout-body {
+                        p {
+                            "The standing policy this request matched has "
+                            b { "expired" }
+                            ", so any grant issued now would already be past its cap. "
+                            "This request can no longer be approved and must be re-submitted \
+                             by the client."
+                        }
                     }
                 }
                 p { a .btn-link href="/ui/requests" { "← Back to pending requests" } }
@@ -1781,7 +1214,7 @@ async fn render_request_detail(
 
     let secret_line = match &secret {
         Some(s) => html! {
-            span .mono { (s.name) } " "
+            span .code-chip { (s.name) } " "
             span .muted {
                 "(stored, version " (s.current_version)
                 ", max tier: "
@@ -1801,7 +1234,7 @@ async fn render_request_detail(
             }
         },
         None => html! {
-            span .mono { (row.secret_name) } " "
+            span .code-chip { (row.secret_name) } " "
             span .caveat { "(NOT stored in Keychute — value required below)" }
         },
     };
@@ -1855,6 +1288,7 @@ async fn render_request_detail(
         "/ui/requests",
         html! {
             div .page-head {
+                a .crumb href="/ui/requests" { "← Pending requests" }
                 h1 { "Access request from " (row.client_name) }
                 p .lede {
                     "Created " (age_label(row.created_at, now)) " ago · expires at "
@@ -1863,7 +1297,10 @@ async fn render_request_detail(
             }
             @if let Some(text) = notice {
                 div .callout .callout-danger {
-                    p .caveat { (text) }
+                    span .callout-icon aria-hidden="true" { (icons::alert_triangle()) }
+                    div .callout-body {
+                        p .caveat { (text) }
+                    }
                 }
             }
             (grant_block(mechanism, &constraints, secret_line))
@@ -1890,28 +1327,30 @@ async fn render_request_detail(
                                         "issued against the secret you pick, and the value "
                                         "field is ignored."
                                     }
-                                    select name=(F_SUBSTITUTE) {
-                                        option value="" selected {
-                                            "— none: enter the value below —"
-                                        }
-                                        @for s in &substitutes {
-                                            option value=(substitute_option_value(s)) {
-                                                (s.name)
-                                                " (version " (s.current_version)
-                                                ", max tier: "
-                                                (Tier::from_int(s.max_tier)
-                                                    .map(|t| t.as_str()).unwrap_or("?"))
-                                                // Substituting is a human decision, so an
-                                                // unvetted deposit is a legitimate choice
-                                                // here — but the operator should know which
-                                                // client chose those bytes.
-                                                @if !s.operator_vetted {
-                                                    @match sub_deposit_origins.get(&s.name) {
-                                                        Some(client) => { ", deposited by " (client) }
-                                                        None => { ", deposited by a client" }
+                                    span .select-wrap {
+                                        select name=(F_SUBSTITUTE) {
+                                            option value="" selected {
+                                                "— none: enter the value below —"
+                                            }
+                                            @for s in &substitutes {
+                                                option value=(substitute_option_value(s)) {
+                                                    (s.name)
+                                                    " (version " (s.current_version)
+                                                    ", max tier: "
+                                                    (Tier::from_int(s.max_tier)
+                                                        .map(|t| t.as_str()).unwrap_or("?"))
+                                                    // Substituting is a human decision, so an
+                                                    // unvetted deposit is a legitimate choice
+                                                    // here — but the operator should know which
+                                                    // client chose those bytes.
+                                                    @if !s.operator_vetted {
+                                                        @match sub_deposit_origins.get(&s.name) {
+                                                            Some(client) => { ", deposited by " (client) }
+                                                            None => { ", deposited by a client" }
+                                                        }
                                                     }
+                                                    ")"
                                                 }
-                                                ")"
                                             }
                                         }
                                     }
@@ -1940,10 +1379,12 @@ async fn render_request_detail(
                                 div .field-grid {
                                     label {
                                         "Injection kind"
-                                        select name="injection_kind" {
-                                            option value="bearer" selected { "bearer (Authorization: Bearer …)" }
-                                            option value="header" { "header (named header)" }
-                                            option value="basic" { "basic-password (Authorization: Basic)" }
+                                        span .select-wrap {
+                                            select name="injection_kind" {
+                                                option value="bearer" selected { "bearer (Authorization: Bearer …)" }
+                                                option value="header" { "header (named header)" }
+                                                option value="basic" { "basic-password (Authorization: Basic)" }
+                                            }
                                         }
                                     }
                                     label {
@@ -1976,10 +1417,10 @@ async fn render_request_detail(
                         }
                     }
                     div .actions-bar {
-                        button .primary type="submit" { "Approve" }
+                        button .approve type="submit" { (icons::check()) "Approve" }
                         // Submits the deny form below: forms cannot nest, and
                         // this keeps both decisions on one row.
-                        button .danger type="submit" form="deny-form" { "Deny" }
+                        button .danger type="submit" form="deny-form" { (icons::x_mark()) "Deny" }
                         a .btn-link href="/ui/requests" { "Decide later" }
                     }
                 }
@@ -1989,8 +1430,9 @@ async fn render_request_detail(
             }
             // A GET to a pre-filled form: it decides nothing about this
             // request, which stays pending until approved or denied above.
-            p {
+            div .foot-actions {
                 a .btn-link href=(new_policy_href(&row.client_name, &row.secret_name, mechanism, &constraints)) {
+                    (icons::plus())
                     "Create a policy for requests like this"
                 }
             }
@@ -2624,14 +2066,14 @@ async fn grants_page(State(state): State<AppState>, headers: HeaderMap) -> UiRes
                         thead {
                             tr {
                                 th { "Client" } th { "Secret" } th { "Mechanism" }
-                                th { "Expires" } th .numeric { "Uses" } th { span .muted { "Action" } }
+                                th { "Expires" } th .numeric { "Uses" } th .actions { "Action" }
                             }
                         }
                         tbody {
                             @for g in &grants {
                                 tr {
                                     td data-label="Client" { b { (g.client_name) } }
-                                    td data-label="Secret" { span .mono { (g.secret_name) } }
+                                    td data-label="Secret" { span .code-chip { (g.secret_name) } }
                                     td data-label="Mechanism" { (mechanism_badge(&g.mechanism)) }
                                     td data-label="Expires" { (relative_time(g.not_after, db_now)) }
                                     td .numeric data-label="Uses" {
@@ -2858,13 +2300,15 @@ fn policy_picker(
 ) -> Markup {
     let absent = selected.filter(|v| !options.iter().any(|(o, _)| o == v));
     html! {
-        select name=(name) {
-            option value="" selected[selected.is_none()] { (blank_label) }
-            @for (value, label) in options {
-                option value=(value) selected[selected == Some(value.as_str())] { (label) }
-            }
-            @if let Some(v) = absent {
-                option value=(v) selected { (v) " (" (absent_note) ")" }
+        span .select-wrap {
+            select name=(name) {
+                option value="" selected[selected.is_none()] { (blank_label) }
+                @for (value, label) in options {
+                    option value=(value) selected[selected == Some(value.as_str())] { (label) }
+                }
+                @if let Some(v) = absent {
+                    option value=(v) selected { (v) " (" (absent_note) ")" }
+                }
             }
         }
     }
@@ -3038,17 +2482,21 @@ fn policy_form(
                 }
                 label {
                     "Mechanism"
-                    select name="mechanism" {
-                        @for m in [Mechanism::Brokered, Mechanism::Autofill, Mechanism::CliRead, Mechanism::DirectRead] {
-                            option value=(m.as_str()) selected[v.mechanism == Some(m)] { (m.as_str()) }
+                    span .select-wrap {
+                        select name="mechanism" {
+                            @for m in [Mechanism::Brokered, Mechanism::Autofill, Mechanism::CliRead, Mechanism::DirectRead] {
+                                option value=(m.as_str()) selected[v.mechanism == Some(m)] { (m.as_str()) }
+                            }
                         }
                     }
                 }
                 label {
                     "Outcome"
-                    select name="outcome" {
-                        @for o in POLICY_OUTCOMES {
-                            option value=(o) selected[v.outcome.as_deref() == Some(o)] { (o) }
+                    span .select-wrap {
+                        select name="outcome" {
+                            @for o in POLICY_OUTCOMES {
+                                option value=(o) selected[v.outcome.as_deref() == Some(o)] { (o) }
+                            }
                         }
                     }
                 }
@@ -3155,7 +2603,7 @@ async fn policies_page(
                         thead {
                             tr {
                                 th { "Client" } th { "Secret" } th { "Mechanism" } th { "Outcome" }
-                                th { "Conditions" } th { span .muted { "Action" } }
+                                th { "Conditions" } th .actions { "Action" }
                             }
                         }
                         tbody {
@@ -3168,8 +2616,8 @@ async fn policies_page(
                                         }
                                     }
                                     td data-label="Secret" {
-                                        @if let Some(s) = &p.secret_name { span .mono { (s) } }
-                                        @else if let Some(t) = &p.secret_tag { span .mono { "tag:" (t) } }
+                                        @if let Some(s) = &p.secret_name { span .code-chip { (s) } }
+                                        @else if let Some(t) = &p.secret_tag { span .code-chip { "tag:" (t) } }
                                         @else { span .muted { "any" } }
                                     }
                                     td data-label="Mechanism" { (mechanism_badge(&p.mechanism)) }
@@ -3249,12 +2697,16 @@ async fn edit_policy_page(
         "Edit policy",
         "/ui/policies",
         html! {
-            (page_head("Edit policy", html! {
-                "Created by " (policy.created_by) " "
-                (relative_time(policy.created_at, now)) ". "
-                "Saving replaces the rule for new requests; grants already issued "
-                "under it keep the limits they were issued with."
-            }))
+            div .page-head {
+                a .crumb href="/ui/policies" { "← Standing policies" }
+                h1 { "Edit policy" }
+                p .lede {
+                    "Created by " (policy.created_by) " "
+                    (relative_time(policy.created_at, now)) ". "
+                    "Saving replaces the rule for new requests; grants already issued "
+                    "under it keep the limits they were issued with."
+                }
+            }
             div .card {
                 (policy_form(
                     &format!("/ui/policies/{id}"),
@@ -3539,7 +2991,7 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                         thead {
                             tr {
                                 th { "Name" } th { "Max tier" } th { "Injection" }
-                                th { "Status" } th { "" }
+                                th { "Status" } th .actions { "Action" }
                             }
                         }
                         tbody {
@@ -3547,8 +2999,8 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                                 tr {
                                     td data-label="Name" {
                                         span {
-                                            b .mono { (s.name) }
-                                            " " span .muted title="Version" { "v" (s.current_version) }
+                                            span .code-chip { (s.name) }
+                                            " " span .muted .numeric title="Version" { "v" (s.current_version) }
                                             @if !s.description.is_empty() {
                                                 span .sub { (s.description) }
                                             }
@@ -3640,19 +3092,23 @@ async fn secrets_page(State(state): State<AppState>, headers: HeaderMap) -> UiRe
                             }
                             label {
                                 "Max tier"
-                                select name="max_tier" {
-                                    @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
-                                        option value=(t.as_str()) selected[t == Tier::Brokered] { (t.as_str()) }
+                                span .select-wrap {
+                                    select name="max_tier" {
+                                        @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
+                                            option value=(t.as_str()) selected[t == Tier::Brokered] { (t.as_str()) }
+                                        }
                                     }
                                 }
                             }
                             label {
                                 "Injection kind"
-                                select name="injection_kind" {
-                                    option value="bearer" selected { "bearer" }
-                                    option value="header" { "header" }
-                                    option value="basic" { "basic-password" }
-                                    option value="aws-sigv4" { "aws-sigv4" }
+                                span .select-wrap {
+                                    select name="injection_kind" {
+                                        option value="bearer" selected { "bearer" }
+                                        option value="header" { "header" }
+                                        option value="basic" { "basic-password" }
+                                        option value="aws-sigv4" { "aws-sigv4" }
+                                    }
                                 }
                             }
                             label {
@@ -3802,21 +3258,25 @@ async fn delete_secret_page(
         "Delete secret",
         "/ui/secrets",
         html! {
-            (page_head("Delete a stored secret", html! {
-                "This removes the credential itself — every stored version of it — from "
-                "the live database, and cannot be undone here. It is "
-                b { "not erasure" }
-                ": database backups taken before now still contain the ciphertext, and "
-                "the KEK that unwraps it still exists, so a restore can bring this "
-                "credential back. Only rotating the credential at the provider makes "
-                "those copies worthless — do that first if that is what you are after."
-            }))
+            div .page-head {
+                a .crumb href="/ui/secrets" { "← Stored secrets" }
+                h1 { "Delete a stored secret" }
+                p .lede {
+                    "This removes the credential itself — every stored version of it — from "
+                    "the live database, and cannot be undone here. It is "
+                    b { "not erasure" }
+                    ": database backups taken before now still contain the ciphertext, and "
+                    "the KEK that unwraps it still exists, so a restore can bring this "
+                    "credential back. Only rotating the credential at the provider makes "
+                    "those copies worthless — do that first if that is what you are after."
+                }
+            }
             div .card {
-                h2 { span .mono { (secret.name) } }
+                h2 { span .code-chip { (secret.name) } }
                 table .kv {
                     tr {
                         th { "Versions stored" }
-                        td { (secret.current_version) " (all of them go)" }
+                        td .numeric { (secret.current_version) " (all of them go)" }
                     }
                     tr {
                         th { "Max tier" }
@@ -3830,12 +3290,12 @@ async fn delete_secret_page(
                     tr {
                         th { "Injection" }
                         td {
-                            span .mono { (secret.injection_kind) }
+                            span .code-chip { (secret.injection_kind) }
                             @if let Some(h) = &secret.injection_header {
-                                " into header " span .mono { (h) }
+                                " into header " span .code-chip { (h) }
                             }
                             @if let Some(u) = &secret.injection_username {
-                                " as user " span .mono { (u) }
+                                " as user " span .code-chip { (u) }
                             }
                         }
                     }
@@ -3845,7 +3305,7 @@ async fn delete_secret_page(
                     @if !tags.is_empty() {
                         tr {
                             th { "Tags" }
-                            td { @for t in &tags { span .mono { (t) } " " } }
+                            td { @for t in &tags { span .code-chip { (t) } " " } }
                         }
                     }
                 }
@@ -3856,17 +3316,20 @@ async fn delete_secret_page(
                     p { "No live grant can currently release this secret." }
                 } @else {
                     div .callout .callout-danger {
-                        p {
-                            "These live grants will be " b { "revoked" }
-                            " — a grant whose secret is gone cannot release anything, "
-                            "and the client will be told so on its next call:"
-                        }
-                        ul {
-                            @for g in &grants {
-                                li {
-                                    span .mono { (g.client_name) }
-                                    " via " span .mono { (g.mechanism) }
-                                    ", until " (g.not_after.format("%Y-%m-%d %H:%M UTC"))
+                        span .callout-icon aria-hidden="true" { (icons::alert_circle()) }
+                        div .callout-body {
+                            p {
+                                "These live grants will be " b { "revoked" }
+                                " — a grant whose secret is gone cannot release anything, "
+                                "and the client will be told so on its next call:"
+                            }
+                            ul .bullet-list {
+                                @for g in &grants {
+                                    li {
+                                        span .mono { (g.client_name) }
+                                        " via " span .mono { (g.mechanism) }
+                                        ", until " (g.not_after.format("%Y-%m-%d %H:%M UTC"))
+                                    }
                                 }
                             }
                         }
@@ -3874,40 +3337,46 @@ async fn delete_secret_page(
                 }
                 @if !pending.is_empty() {
                     div .callout .callout-attention {
-                        p {
-                            (pending.len())
-                            @if pending.len() == 1 { " pending request asks" } @else { " pending requests ask" }
-                            " for this secret. They stay pending: approving one after the "
-                            "deletion means typing a value in yourself or releasing a "
-                            "different stored secret instead."
+                        span .callout-icon aria-hidden="true" { (icons::alert_triangle()) }
+                        div .callout-body {
+                            p {
+                                (pending.len())
+                                @if pending.len() == 1 { " pending request asks" } @else { " pending requests ask" }
+                                " for this secret. They stay pending: approving one after the "
+                                "deletion means typing a value in yourself or releasing a "
+                                "different stored secret instead."
+                            }
                         }
                     }
                 }
                 @if !selecting.is_empty() {
                     div .callout .callout-attention {
-                        p {
-                            "These standing policies select this secret and are "
-                            b { "kept" } " — a by-name row would apply again to anything "
-                            "later created under the same name. Delete them separately on "
-                            a href="/ui/policies" { "the policies page" } " if they are no "
-                            "longer wanted:"
-                        }
-                        ul {
-                            @for p in &selecting {
-                                li {
-                                    (policy_outcome_badge(&p.outcome)) " "
-                                    span .mono { (p.mechanism) }
-                                    " for client "
-                                    span .mono {
-                                        @match &p.client_name {
-                                            Some(c) => { (c) }
-                                            None => { "ANY CLIENT" }
+                        span .callout-icon aria-hidden="true" { (icons::alert_triangle()) }
+                        div .callout-body {
+                            p {
+                                "These standing policies select this secret and are "
+                                b { "kept" } " — a by-name row would apply again to anything "
+                                "later created under the same name. Delete them separately on "
+                                a href="/ui/policies" { "the policies page" } " if they are no "
+                                "longer wanted:"
+                            }
+                            ul .bullet-list {
+                                @for p in &selecting {
+                                    li {
+                                        (policy_outcome_badge(&p.outcome)) " "
+                                        span .mono { (p.mechanism) }
+                                        " for client "
+                                        span .mono {
+                                            @match &p.client_name {
+                                                Some(c) => { (c) }
+                                                None => { "ANY CLIENT" }
+                                            }
                                         }
-                                    }
-                                    @match (&p.secret_name, &p.secret_tag) {
-                                        (Some(_), _) => { " (this secret by name)" }
-                                        (None, Some(tag)) => { " (tag " span .mono { (tag) } ")" }
-                                        (None, None) => { " (any secret)" }
+                                        @match (&p.secret_name, &p.secret_tag) {
+                                            (Some(_), _) => { " (this secret by name)" }
+                                            (None, Some(tag)) => { " (tag " span .mono { (tag) } ")" }
+                                            (None, None) => { " (any secret)" }
+                                        }
                                     }
                                 }
                             }
@@ -3929,7 +3398,7 @@ async fn delete_secret_page(
                     form method="post" action={ "/ui/secrets/" (secret.id) "/deleted" } .inline {
                         input type="hidden" name="csrf_token" value=(confirm_token);
                         input type="hidden" name="current_version" value=(marker);
-                        button .danger type="submit" {
+                        button .danger-solid type="submit" {
                             "Delete " (secret.name) " permanently"
                         }
                     }
@@ -4079,16 +3548,20 @@ async fn edit_secret_page(
         "Edit secret",
         "/ui/secrets",
         html! {
-            (page_head("Edit secret", html! {
-                span .mono { (secret.name) } " · v" (secret.current_version)
-                @if !secret.operator_vetted {
-                    " · "
-                    @match &deposit_origin {
-                        Some((client, _)) => { "deposited by " span .mono { (client) } }
-                        None => { "deposited by a client" }
+            div .page-head {
+                a .crumb href="/ui/secrets" { "← Stored secrets" }
+                h1 { "Edit secret" }
+                p .lede {
+                    span .code-chip { (secret.name) } " · v" (secret.current_version)
+                    @if !secret.operator_vetted {
+                        " · "
+                        @match &deposit_origin {
+                            Some((client, _)) => { "deposited by " span .mono { (client) } }
+                            None => { "deposited by a client" }
+                        }
                     }
                 }
-            }))
+            }
             div .card {
                 h2 { "Settings" }
                 p .muted {
@@ -4107,17 +3580,21 @@ async fn edit_secret_page(
                         }
                         label {
                             "Max tier"
-                            select name="max_tier" {
-                                @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
-                                    option value=(t.as_str()) selected[current_tier == Some(t)] { (t.as_str()) }
+                            span .select-wrap {
+                                select name="max_tier" {
+                                    @for t in [Tier::Brokered, Tier::TrustedClient, Tier::CooperatingClient, Tier::Direct] {
+                                        option value=(t.as_str()) selected[current_tier == Some(t)] { (t.as_str()) }
+                                    }
                                 }
                             }
                         }
                         label {
                             "Injection kind"
-                            select name="injection_kind" {
-                                @for (value, label) in [("bearer", "bearer"), ("header", "header"), ("basic", "basic-password"), ("aws-sigv4", "aws-sigv4")] {
-                                    option value=(value) selected[kind == value] { (label) }
+                            span .select-wrap {
+                                select name="injection_kind" {
+                                    @for (value, label) in [("bearer", "bearer"), ("header", "header"), ("basic", "basic-password"), ("aws-sigv4", "aws-sigv4")] {
+                                        option value=(value) selected[kind == value] { (label) }
+                                    }
                                 }
                             }
                         }
