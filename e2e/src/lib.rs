@@ -135,6 +135,8 @@ pub struct SpawnOpts {
     pub max_deposits_per_hour_per_client: i64,
     /// Full replacement for the default `clients:` YAML block when set.
     pub clients_yaml: Option<String>,
+    /// Extra top-level YAML appended to the generated config (e.g. `openai:`).
+    pub extra_yaml: Option<String>,
 }
 
 impl Default for SpawnOpts {
@@ -147,6 +149,7 @@ impl Default for SpawnOpts {
             replay_window_seconds: 3,
             max_deposits_per_hour_per_client: 20,
             clients_yaml: None,
+            extra_yaml: None,
         }
     }
 }
@@ -468,6 +471,7 @@ impl TestEnv {
             .clients_yaml
             .clone()
             .unwrap_or_else(|| clients_yaml(&["brokered", "autofill"], &["brokered", "cli-read"]));
+        let extra_yaml = opts.extra_yaml.clone().unwrap_or_default();
         let config = format!(
             "listen_addr: \"127.0.0.1:{server_port}\"\n\
              external_url: \"{external_url}\"\n\
@@ -484,6 +488,7 @@ impl TestEnv {
              \x20 base_url: \"http://127.0.0.1:{pushover_port}\"\n\
              \x20 token: \"t\"\n\
              \x20 user_key: \"u\"\n\
+             {extra_yaml}\
              limits:\n\
              \x20 max_pending_per_client: {max_pending}\n\
              \x20 max_waits_per_client: {max_waits}\n\

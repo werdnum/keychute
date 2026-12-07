@@ -110,11 +110,12 @@ pub(crate) async fn secret_incarnation_exists(
 /// could land just after a zero count and become permanently undecryptable
 /// once the operator removes the KEK.
 ///
-/// Counts `secret_versions.kek_id` and `access_requests.context_kek_id` —
-/// every place a keyset-wrapped DEK is stored. Grant passthrough payloads are
-/// intentionally not counted: they are wrapped under the process-local
-/// ephemeral KEK, which is not in the keyset and dies with the process
-/// ([`PassthroughPayload`]), so no `kek_id` here can ever be one of theirs.
+/// Counts `secret_versions.kek_id`, `access_requests.context_kek_id`, and
+/// `access_requests.assessment_kek_id` — every place a keyset-wrapped DEK is
+/// stored. Grant passthrough payloads are intentionally not counted: they are
+/// wrapped under the process-local ephemeral KEK, which is not in the keyset
+/// and dies with the process ([`PassthroughPayload`]), so no `kek_id` here can
+/// ever be one of theirs.
 pub async fn verify_no_references(db: &sqlx::PgPool, kek_id: &str) -> anyhow::Result<bool> {
     let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('keychute-kek'))")
@@ -122,7 +123,8 @@ pub async fn verify_no_references(db: &sqlx::PgPool, kek_id: &str) -> anyhow::Re
         .await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM secret_versions WHERE kek_id = $1) \
-              + (SELECT count(*) FROM access_requests WHERE context_kek_id = $1)",
+              + (SELECT count(*) FROM access_requests WHERE context_kek_id = $1) \
+              + (SELECT count(*) FROM access_requests WHERE assessment_kek_id = $1)",
     )
     .bind(kek_id)
     .fetch_one(&mut *tx)
@@ -151,8 +153,9 @@ pub use policies::{
 pub use requests::{
     count_pending, count_pending_for_client, expire_stale, get_request, increment_push_attempts,
     insert_access_request, list_notify_only_needing_push, list_pending, list_pending_needing_push,
-    mark_push_delivered, purge_request_context, resolve_approve, resolve_deny, AccessRequestRow,
-    GrantParams, InsertedRequest, NewAccessRequest, PassthroughPayload,
+    mark_push_delivered, purge_request_context, record_request_assessment, resolve_approve,
+    resolve_deny, AccessRequestRow, GrantParams, InsertedRequest, NewAccessRequest,
+    PassthroughPayload,
 };
 pub use secrets::{
     client_deposit_origin, client_deposit_origins, count_secrets, create_secret,

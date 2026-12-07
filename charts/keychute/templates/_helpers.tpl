@@ -111,6 +111,9 @@ take effect (nothing is re-read at runtime).
 {{- if .Values.pushover.enabled -}}
 {{- $secrets = append $secrets .Values.pushover.secretName -}}
 {{- end -}}
+{{- if .Values.openai.enabled -}}
+{{- $secrets = append $secrets .Values.openai.secretName -}}
+{{- end -}}
 {{- if .Values.upstreamCA.secretName -}}
 {{- $secrets = append $secrets .Values.upstreamCA.secretName -}}
 {{- end -}}

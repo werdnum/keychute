@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::crypto::{EphemeralKek, Keyset};
 use crate::notify::Notifier;
+use crate::summarizer::Summarizer;
 use anyhow::Context;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
@@ -17,6 +18,8 @@ pub struct Inner {
     pub keyset: Keyset,
     pub ephemeral_kek: EphemeralKek,
     pub notifier: Arc<dyn Notifier>,
+    /// Optional AI permission-assessment summarizer (None when `openai` is not configured).
+    pub summarizer: Option<Arc<Summarizer>>,
     /// Wakes wait-endpoint pollers when a request resolves.
     pub resolve_notify: tokio::sync::Notify,
     /// Serializes push dedup-check + send (single replica by design, §5), so
@@ -62,6 +65,7 @@ impl AppState {
         tracing::info!(?changes, "reconciled provisioned policies");
 
         let notifier = crate::notify::build_notifier(&config)?;
+        let summarizer = crate::summarizer::build_summarizer(&config)?;
         let mut upstream_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10));
@@ -83,6 +87,7 @@ impl AppState {
             keyset,
             ephemeral_kek: EphemeralKek::generate(),
             notifier,
+            summarizer,
             resolve_notify: tokio::sync::Notify::new(),
             push_lock: tokio::sync::Mutex::new(()),
             wait_counts: Mutex::new(HashMap::new()),

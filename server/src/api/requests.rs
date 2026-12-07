@@ -447,6 +447,9 @@ pub async fn create(
         // Cap inherited from the matching standing policy row: the auto-approve
         // path applies it below, and a later human approval reads it off the row.
         policy_not_after: evaluation.policy_not_after,
+        assessment_state: (matches!(evaluation.decision, policy::Decision::RequireApproval)
+            && state.summarizer.is_some())
+        .then(|| crate::summarizer::ASSESSMENT_STATE_PENDING.to_owned()),
         idem_client: client.name().to_owned(),
         idem_key: req.idempotency_key.clone(),
         idem_mac: idem_mac.to_vec(),
@@ -595,6 +598,39 @@ pub async fn create(
             Ok((StatusCode::CREATED, Json(status)).into_response())
         }
         policy::Decision::RequireApproval => {
+            // Kick off best-effort AI permission assessment in the background so
+            // request creation and server-vocabulary push delivery are never
+            // delayed or blocked by an outbound LLM call.
+            if let Some(summarizer) = state.summarizer.clone() {
+                let state_bg = state.clone();
+                let req_id = row.id;
+                let client_name = client.name().to_owned();
+                let secret_name = req.secret_name.clone();
+                let secret_stored = secret.is_some();
+                let secret_description = secret.as_ref().map(|s| s.description.clone());
+                let secret_operator_vetted = secret.as_ref().map(|s| s.operator_vetted);
+                let mechanism = req.mechanism;
+                let constraints_bg = constraints.clone();
+                let context_bg = (!req.context.reason.is_empty()
+                    || req.context.structured.is_some())
+                .then(|| req.context.clone());
+                tokio::spawn(async move {
+                    generate_and_record_assessment(
+                        state_bg,
+                        summarizer,
+                        req_id,
+                        client_name,
+                        secret_name,
+                        secret_stored,
+                        secret_description,
+                        secret_operator_vetted,
+                        mechanism,
+                        constraints_bg,
+                        context_bg,
+                    )
+                    .await;
+                });
+            }
             // No notifier configured: leave push_delivered_at NULL so the row
             // honestly reads "undelivered" (the sweeper also skips it).
             if state.notifier.is_real() {
@@ -671,6 +707,102 @@ pub async fn create(
                 auto_approved: false,
             };
             Ok((StatusCode::CREATED, Json(status)).into_response())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_and_record_assessment(
+    state: AppState,
+    summarizer: std::sync::Arc<crate::summarizer::Summarizer>,
+    request_id: Uuid,
+    client_name: String,
+    secret_name: String,
+    secret_stored: bool,
+    secret_description: Option<String>,
+    secret_operator_vetted: Option<bool>,
+    mechanism: Mechanism,
+    constraints: Constraints,
+    context: Option<keychute_types::RequestContext>,
+) {
+    let secret_deposit_client = if secret_operator_vetted == Some(false) {
+        db::client_deposit_origin(&state.db, &secret_name)
+            .await
+            .ok()
+            .flatten()
+            .map(|(c, _)| c)
+    } else {
+        None
+    };
+    let input = crate::summarizer::AssessmentInput {
+        client_name,
+        secret_name,
+        secret_stored,
+        secret_description,
+        secret_operator_vetted,
+        secret_deposit_client,
+        mechanism,
+        constraints,
+        context,
+    };
+    match summarizer.summarize(&input).await {
+        Ok(assessment) => {
+            let bytes = match serde_json::to_vec(&assessment) {
+                Ok(b) => SecretBytes::new(b.into_boxed_slice()),
+                Err(err) => {
+                    tracing::warn!(
+                        %request_id,
+                        error = %err,
+                        "serializing AI permission assessment failed"
+                    );
+                    let _ = db::record_request_assessment(
+                        &state.db,
+                        request_id,
+                        crate::summarizer::ASSESSMENT_STATE_FAILED,
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let keyset = &state.keyset;
+            let seal: db::SealFn<'_> =
+                Box::new(move || keyset.seal(&bytes, AadContext::RequestAssessment { request_id }));
+            if let Err(err) = db::record_request_assessment(
+                &state.db,
+                request_id,
+                crate::summarizer::ASSESSMENT_STATE_GENERATED,
+                Some(seal),
+            )
+            .await
+            {
+                tracing::warn!(
+                    %request_id,
+                    error = %err,
+                    "persisting AI permission assessment failed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                %request_id,
+                error = %err,
+                "AI permission assessment failed; continuing without one"
+            );
+            if let Err(db_err) = db::record_request_assessment(
+                &state.db,
+                request_id,
+                crate::summarizer::ASSESSMENT_STATE_FAILED,
+                None,
+            )
+            .await
+            {
+                tracing::warn!(
+                    %request_id,
+                    error = %db_err,
+                    "recording failed AI permission assessment state failed"
+                );
+            }
         }
     }
 }

@@ -931,6 +931,7 @@ mod tests {
             constraints: serde_json::json!({"ttl_seconds": 600}),
             expires_at,
             policy_not_after: None,
+            assessment_state: None,
             idem_client: "test-client".into(),
             idem_key: idem.into(),
             idem_mac: vec![0u8; 32],

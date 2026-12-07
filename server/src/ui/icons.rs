@@ -99,3 +99,9 @@ pub(super) fn empty_tray() -> Icon {
         r#"<svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12h4.2l1.8 3h5l1.8-3h4.2"/><path d="M5.45 5.11L3.5 12v6a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6l-1.95-6.89A2 2 0 0 0 16.63 4H7.37a2 2 0 0 0-1.92 1.11z"/></svg>"#,
     )
 }
+
+pub(super) fn sparkles() -> Icon {
+    PreEscaped(
+        r#"<svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>"#,
+    )
+}

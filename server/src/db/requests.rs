@@ -17,6 +17,11 @@ pub struct AccessRequestRow {
     pub context_nonce: Option<Vec<u8>>,
     pub context_wrapped_dek: Option<Vec<u8>>,
     pub context_kek_id: Option<String>,
+    pub assessment_ciphertext: Option<Vec<u8>>,
+    pub assessment_nonce: Option<Vec<u8>>,
+    pub assessment_wrapped_dek: Option<Vec<u8>>,
+    pub assessment_kek_id: Option<String>,
+    pub assessment_state: Option<String>,
     pub state: String,
     /// Expiry of the standing policy row that matched at creation time, when
     /// one did. A later human approval caps the grant at it (migration 0005).
@@ -53,6 +58,9 @@ pub struct NewAccessRequest {
     /// Cap inherited from the matching standing policy row (see
     /// [`AccessRequestRow::policy_not_after`]).
     pub policy_not_after: Option<DateTime<Utc>>,
+    /// Initial AI assessment state (`Some("pending")` when AI assessments are
+    /// enabled for a pending human-reviewed request, `None` otherwise).
+    pub assessment_state: Option<String>,
     pub idem_client: String,
     pub idem_key: String,
     pub idem_mac: Vec<u8>,
@@ -89,8 +97,8 @@ pub async fn insert_access_request(
         "INSERT INTO access_requests \
          (client_name, secret_name, mechanism, constraints, \
           context_ciphertext, context_nonce, context_wrapped_dek, context_kek_id, \
-          expires_at, policy_not_after, idem_client, idem_key, idem_mac) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+          assessment_state, expires_at, policy_not_after, idem_client, idem_key, idem_mac) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          ON CONFLICT (idem_client, idem_key) DO NOTHING \
          RETURNING *",
     )
@@ -102,6 +110,7 @@ pub async fn insert_access_request(
     .bind(context.as_ref().map(|s| s.nonce.as_slice()))
     .bind(context.as_ref().map(|s| s.wrapped_dek.as_slice()))
     .bind(context.as_ref().map(|s| s.kek_id.as_str()))
+    .bind(&req.assessment_state)
     .bind(req.expires_at)
     .bind(req.policy_not_after)
     .bind(&req.idem_client)
@@ -414,19 +423,61 @@ pub async fn expire_stale(db: &PgPool) -> anyhow::Result<u64> {
     Ok(expired.len() as u64)
 }
 
-/// Purge encrypted context from requests that reached a terminal state before
-/// `cutoff` (retention decided by the sweeper). Returns rows purged.
-/// Retention is measured on the DATABASE clock (`resolved_at` is written with
-/// SQL `now()`), same as the other purge cutoffs: the process clock plays no
-/// part in deciding what is old enough to destroy.
+/// Persist the outcome of an AI permission assessment for a request whose
+/// `assessment_state` is still `'pending'`. Seals inside the transaction under
+/// the KEK shared advisory lock (addendum #19). Returns true if the row was
+/// updated (false if already recorded or row disappeared).
+pub async fn record_request_assessment(
+    db: &PgPool,
+    request_id: Uuid,
+    state: &str,
+    seal_assessment: Option<super::SealFn<'_>>,
+) -> anyhow::Result<bool> {
+    let mut tx = db.begin().await?;
+    let sealed = match seal_assessment {
+        Some(seal) => {
+            super::take_kek_shared_lock(&mut tx).await?;
+            Some(seal().map_err(|e| anyhow::anyhow!("sealing request assessment: {e}"))?)
+        }
+        None => None,
+    };
+    let updated = sqlx::query(
+        "UPDATE access_requests \
+         SET assessment_ciphertext = $2, \
+             assessment_nonce = $3, \
+             assessment_wrapped_dek = $4, \
+             assessment_kek_id = $5, \
+             assessment_state = $6 \
+         WHERE id = $1 AND assessment_state = 'pending'",
+    )
+    .bind(request_id)
+    .bind(sealed.as_ref().map(|s| s.ciphertext.as_slice()))
+    .bind(sealed.as_ref().map(|s| s.nonce.as_slice()))
+    .bind(sealed.as_ref().map(|s| s.wrapped_dek.as_slice()))
+    .bind(sealed.as_ref().map(|s| s.kek_id.as_str()))
+    .bind(state)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+/// Purge encrypted context and encrypted AI assessment from requests that
+/// reached a terminal state before `cutoff` (retention decided by the sweeper).
+/// Returns rows purged. Retention is measured on the DATABASE clock
+/// (`resolved_at` is written with SQL `now()`), same as the other purge
+/// cutoffs: the process clock plays no part in deciding what is old enough to
+/// destroy.
 pub async fn purge_request_context(db: &PgPool, retention_seconds: i64) -> anyhow::Result<u64> {
     let res = sqlx::query(
         "UPDATE access_requests \
          SET context_ciphertext = NULL, context_nonce = NULL, \
-             context_wrapped_dek = NULL, context_kek_id = NULL \
+             context_wrapped_dek = NULL, context_kek_id = NULL, \
+             assessment_ciphertext = NULL, assessment_nonce = NULL, \
+             assessment_wrapped_dek = NULL, assessment_kek_id = NULL \
          WHERE state <> 'pending' AND resolved_at IS NOT NULL \
            AND resolved_at < now() - make_interval(secs => $1::double precision) \
-           AND context_ciphertext IS NOT NULL",
+           AND (context_ciphertext IS NOT NULL OR assessment_ciphertext IS NOT NULL)",
     )
     .bind(retention_seconds as f64)
     .execute(db)

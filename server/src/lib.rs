@@ -12,6 +12,7 @@ pub mod policy;
 pub mod proxy;
 pub mod sigv4;
 pub mod state;
+pub mod summarizer;
 pub mod ui;
 
 use anyhow::Context;

@@ -444,9 +444,9 @@ a:hover { color: var(--accent-hover); }
   background: var(--warn-surface);
 }
 
-/* ---- trust boundary blocks (grant vs untrusted client context) ---- */
+/* ---- trust boundary blocks (grant vs AI assessment vs untrusted client context) ---- */
 
-.grant-block, .context-block {
+.grant-block, .assessment-block, .context-block {
   border-radius: var(--radius);
   margin: 0 0 1.25rem;
   overflow: hidden;
@@ -455,6 +455,12 @@ a:hover { color: var(--accent-hover); }
 .grant-block {
   background: var(--surface);
   border: 1px solid var(--ok-border);
+  box-shadow: var(--shadow), var(--shadow-inset);
+}
+
+.assessment-block {
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
   box-shadow: var(--shadow), var(--shadow-inset);
 }
 
@@ -474,6 +480,11 @@ a:hover { color: var(--accent-hover); }
 .grant-block .block-head {
   background: var(--ok-surface);
   border-bottom-color: var(--ok-border);
+}
+
+.assessment-block .block-head {
+  background: var(--accent-soft);
+  border-bottom-color: var(--accent-border);
 }
 
 .context-block .block-head {
@@ -496,6 +507,12 @@ a:hover { color: var(--accent-hover); }
   background: var(--ok-bg);
   border: 1px solid var(--ok-border);
   color: var(--ok);
+}
+
+.assessment-block .block-head-icon {
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
 }
 
 .context-block .block-head-icon {
@@ -532,7 +549,42 @@ a:hover { color: var(--accent-hover); }
 }
 
 .grant-block .block-label { color: var(--ok); }
+.assessment-block .block-label { color: var(--accent); }
 .context-block .block-label { color: var(--warn); }
+
+.assessment-text {
+  font-size: 1.02rem;
+  line-height: 1.55;
+  color: var(--text);
+  margin: 0 0 0.75rem;
+}
+
+.assessment-effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0 0 0.75rem;
+}
+
+.effect-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.56rem;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.71rem;
+  font-weight: 660;
+  letter-spacing: 0.03em;
+  line-height: 1.4;
+}
+
+.effect-pill-notable {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
 
 .reason-box {
   background: var(--surface);

@@ -23,6 +23,7 @@ use crate::db::requests::{AccessRequestRow, GrantParams, PassthroughPayload};
 use crate::db::ui_ext::StoreSecretParams;
 use crate::policy;
 use crate::state::AppState;
+use crate::summarizer::{PermissionAssessment, ASSESSMENT_STATE_PENDING};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -619,6 +620,96 @@ fn context_block(context: Option<&RequestContext>, mechanism: Mechanism) -> Mark
     }
 }
 
+/// AI-generated permission assessment block (optional review aid, never
+/// authoritative). All model-generated strings render as maud TEXT nodes only
+/// (auto-escaped).
+fn assessment_block(
+    assessment: Option<&PermissionAssessment>,
+    assessment_state: Option<&str>,
+    show_pending_notice: bool,
+) -> Markup {
+    if let Some(a) = assessment {
+        html! {
+            section .assessment-block {
+                div .block-head {
+                    span .block-head-icon aria-hidden="true" { (icons::sparkles()) }
+                    div .block-head-text {
+                        span .block-label { "AI review aid" }
+                        h2 { "Permission requested" }
+                    }
+                }
+                div .block-body {
+                    p .assessment-text { (a.request) }
+                    @if !a.effects.is_empty() {
+                        div .assessment-effects {
+                            @for effect in &a.effects {
+                                span .effect-pill .effect-pill-notable[effect.is_notable()] {
+                                    (effect.label())
+                                }
+                            }
+                        }
+                    }
+                    details .more {
+                        summary { "Assessment metadata" }
+                        p .muted {
+                            "Model " (a.model) "; prompt " (a.prompt_version)
+                            "; schema " (a.schema_version) ". Machine-generated; verify "
+                            "against the server-enforced grant above and client context below."
+                        }
+                    }
+                }
+            }
+        }
+    } else if show_pending_notice && assessment_state == Some(ASSESSMENT_STATE_PENDING) {
+        html! {
+            section .assessment-block {
+                div .block-head {
+                    span .block-head-icon aria-hidden="true" { (icons::sparkles()) }
+                    div .block-head-text {
+                        span .block-label { "AI review aid" }
+                        h2 { "Permission requested" }
+                    }
+                }
+                div .block-body {
+                    p .muted {
+                        "Generating AI permission assessment — reload in a moment to view it. "
+                        "You can approve or deny now based on the grant and context."
+                    }
+                }
+            }
+        }
+    } else {
+        html! {}
+    }
+}
+
+/// Decrypt the stored AI permission assessment, if any. Anything undecryptable
+/// renders as absent (never blocks approval).
+fn decrypt_assessment(state: &AppState, row: &AccessRequestRow) -> Option<PermissionAssessment> {
+    let (ct, nonce, dek, kek_id) = (
+        row.assessment_ciphertext.as_deref()?,
+        row.assessment_nonce.as_deref()?,
+        row.assessment_wrapped_dek.as_deref()?,
+        row.assessment_kek_id.as_deref()?,
+    );
+    let aad = AadContext::RequestAssessment { request_id: row.id };
+    let opened = if kek_id == EPHEMERAL_KEK_ID {
+        state.ephemeral_kek.open(ct, nonce, dek, aad)
+    } else {
+        state.keyset.open(ct, nonce, dek, kek_id, aad)
+    };
+    match opened {
+        Ok(plain) => {
+            use secrecy::ExposeSecret;
+            serde_json::from_slice(plain.expose_secret()).ok()
+        }
+        Err(err) => {
+            tracing::warn!(request_id = %row.id, error = %err, "request assessment undecryptable");
+            None
+        }
+    }
+}
+
 /// Decrypt the stored request context, if any. Ephemeral-KEK rows are opened
 /// with the process key; anything undecryptable renders as absent.
 fn decrypt_context(state: &AppState, row: &AccessRequestRow) -> Option<RequestContext> {
@@ -1110,6 +1201,7 @@ async fn render_request_detail(
         let substituted = released != row.secret_name;
         let secret = db::get_secret_by_name(&state.db, &released).await?;
         let context = decrypt_context(state, row);
+        let assessment = decrypt_assessment(state, row);
         let secret_line = html! {
             @match &secret {
                 Some(s) => {
@@ -1166,6 +1258,7 @@ async fn render_request_detail(
                     }
                 }
                 (grant_block(mechanism, &constraints, secret_line))
+                (assessment_block(assessment.as_ref(), row.assessment_state.as_deref(), false))
                 (context_block(context.as_ref(), mechanism))
                 div .foot-actions {
                     a .btn-link href=(new_policy_href(&row.client_name, &released, mechanism, &constraints)) {
@@ -1211,6 +1304,7 @@ async fn render_request_detail(
         _ => None,
     };
     let context = decrypt_context(state, row);
+    let assessment = decrypt_assessment(state, row);
 
     let secret_line = match &secret {
         Some(s) => html! {
@@ -1304,6 +1398,7 @@ async fn render_request_detail(
                 }
             }
             (grant_block(mechanism, &constraints, secret_line))
+            (assessment_block(assessment.as_ref(), row.assessment_state.as_deref(), true))
             (context_block(context.as_ref(), mechanism))
 
             div .card {
@@ -4469,5 +4564,46 @@ mod tests {
             past_relative_label(now - Duration::hours(51), now),
             "2d 3h ago"
         );
+    }
+
+    #[test]
+    fn assessment_block_renders_and_escapes_output() {
+        use crate::summarizer::{PermissionEffect, ASSESSMENT_STATE_FAILED};
+
+        let a = PermissionAssessment {
+            request: "send one GET <script>alert(1)</script> to api.example.com.".into(),
+            effects: vec![
+                PermissionEffect::BrokeredOnly,
+                PermissionEffect::ReadOnly,
+                PermissionEffect::ExternalEgress,
+            ],
+            schema_version: "v1".into(),
+            prompt_version: "2026-12-07".into(),
+            model: "gpt-6.1-terra".into(),
+            generated_at: Utc::now(),
+        };
+        let html = assessment_block(Some(&a), Some("generated"), true).into_string();
+        assert!(html.contains("Permission requested"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("BROKERED ONLY"));
+        assert!(html.contains("READ ONLY"));
+        assert!(html.contains("EXTERNAL EGRESS"));
+        assert!(html.contains("Model gpt-6.1-terra; prompt 2026-12-07; schema v1."));
+
+        // Pending notice only on pending pages, never on resolved pages.
+        let pending = assessment_block(None, Some(ASSESSMENT_STATE_PENDING), true).into_string();
+        assert!(pending.contains("Generating AI permission assessment"));
+        assert!(
+            assessment_block(None, Some(ASSESSMENT_STATE_PENDING), false)
+                .into_string()
+                .is_empty()
+        );
+
+        // Failed or disabled renders nothing.
+        assert!(assessment_block(None, Some(ASSESSMENT_STATE_FAILED), true)
+            .into_string()
+            .is_empty());
+        assert!(assessment_block(None, None, true).into_string().is_empty());
     }
 }
