@@ -4576,11 +4576,7 @@ mod tests {
 
         let a = PermissionAssessment {
             request: "send one GET <script>alert(1)</script> to api.example.com.".into(),
-            effects: vec![
-                PermissionEffect::BrokeredOnly,
-                PermissionEffect::ReadOnly,
-                PermissionEffect::ExternalEgress,
-            ],
+            effects: vec![PermissionEffect::ReadOnly, PermissionEffect::ExternalEgress],
             schema_version: "v1".into(),
             prompt_version: "2026-12-07".into(),
             model: "gpt-6.1-terra".into(),
@@ -4590,7 +4586,6 @@ mod tests {
         assert!(html.contains("Permission requested"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
-        assert!(html.contains("BROKERED ONLY"));
         assert!(html.contains("READ ONLY"));
         assert!(html.contains("EXTERNAL EGRESS"));
         assert!(html.contains("Model gpt-6.1-terra; prompt 2026-12-07; schema v1."));

@@ -28,7 +28,7 @@ async fn start_fake_openai(
                             "finish_reason": "stop",
                             "message": {
                                 "role": "assistant",
-                                "content": "{\"request\":\"read plaintext secret my-deploy-key once via the CLI for 10 minutes (claimed purpose: seal into cluster).\",\"effects\":[\"AGENT_READABLE\",\"RELEASES_SECRET\",\"NOT_YET_STORED\",\"BROAD_SCOPE\"]}"
+                                "content": "{\"request\":\"release my-deploy-key once via the CLI for 10 minutes (claimed: seal into cluster).\",\"effects\":[\"SECURITY_CONFIG\",\"BROAD_SCOPE\"]}"
                             }
                         }]
                     })),
@@ -108,12 +108,11 @@ async fn ai_assessment_persists_encrypted_and_renders_on_approval_ui() {
         .unwrap();
     assert!(page.contains("Permission requested"), "{page}");
     assert!(
-        page.contains("read plaintext secret my-deploy-key once via the CLI for 10 minutes"),
+        page.contains("release my-deploy-key once via the CLI for 10 minutes"),
         "{page}"
     );
-    assert!(page.contains("RELEASES SECRET"), "{page}");
-    assert!(page.contains("AGENT READABLE"), "{page}");
-    assert!(page.contains("NOT YET STORED"), "{page}");
+    assert!(page.contains("SECURITY CONFIG"), "{page}");
+    assert!(page.contains("BROAD SCOPE"), "{page}");
     assert!(page.contains("Model gpt-6.1-terra"), "{page}");
 
     // Pushover keeps its server-vocabulary-only invariant (never leaks the
@@ -141,8 +140,7 @@ async fn ai_assessment_persists_encrypted_and_renders_on_approval_ui() {
         .await
         .unwrap();
     assert!(
-        resolved_page
-            .contains("read plaintext secret my-deploy-key once via the CLI for 10 minutes"),
+        resolved_page.contains("release my-deploy-key once via the CLI for 10 minutes"),
         "{resolved_page}"
     );
 }
