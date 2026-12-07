@@ -37,6 +37,13 @@ config file (Helm values `secrets:` / `policies:`), with values read from
 mounted Kubernetes Secrets, and brokered calls can be AWS SigV4-signed for
 S3-compatible APIs (injection kind `aws-sigv4`).
 
+When `openai` is configured (Helm values `openai.enabled: true` plus an API key
+Secret, default model `gpt-6.1-terra` at `low` reasoning effort), Keychute also
+generates a best-effort AI permission assessment for each human-reviewed
+pending request — a short plain-English description of what pressing Approve
+permits plus factual effect tags — stored encrypted at rest alongside client
+context and shown on the OIDC-protected approval UI (never in Pushover pushes).
+
 ## Development
 
 Requires Rust (stable) and PostgreSQL 16.

@@ -48,6 +48,8 @@ pub struct Config {
     #[serde(default)]
     pub pushover: Option<PushoverConfig>,
     #[serde(default)]
+    pub openai: Option<OpenAiConfig>,
+    #[serde(default)]
     pub limits: Limits,
 }
 
@@ -374,6 +376,33 @@ fn default_pushover_base() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiConfig {
+    #[serde(default = "default_openai_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_openai_model")]
+    pub model: String,
+    #[serde(default = "default_openai_reasoning_effort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_path: Option<PathBuf>,
+}
+
+fn default_openai_base_url() -> String {
+    crate::summarizer::DEFAULT_OPENAI_BASE_URL.into()
+}
+
+fn default_openai_model() -> String {
+    crate::summarizer::DEFAULT_OPENAI_MODEL.into()
+}
+
+fn default_openai_reasoning_effort() -> Option<String> {
+    Some(crate::summarizer::DEFAULT_OPENAI_REASONING_EFFORT.into())
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Limits {
     pub max_pending_per_client: i64,
@@ -635,6 +664,25 @@ impl Config {
         }
         if let Some(p) = &self.pushover {
             validate_outbound_https("pushover.base_url", &p.base_url, insecure_ok)?;
+        }
+        if let Some(o) = &self.openai {
+            validate_outbound_https("openai.base_url", &o.base_url, insecure_ok)?;
+            if o.model.trim().is_empty() {
+                bail!("openai.model must not be empty");
+            }
+            if let Some(effort) = o.reasoning_effort.as_deref().map(str::trim) {
+                if !effort.is_empty()
+                    && !matches!(
+                        effort,
+                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    )
+                {
+                    bail!(
+                        "openai.reasoning_effort {effort:?} is not a supported level \
+                         (expected one of none, minimal, low, medium, high, xhigh, max, or empty)"
+                    );
+                }
+            }
         }
         if let Some(oidc) = &self.human_auth.oidc {
             validate_outbound_https("human_auth.oidc.jwks_url", &oidc.jwks_url, insecure_ok)?;
@@ -979,5 +1027,39 @@ clients:
         assert_eq!(trim_one_newline(b"k\r\n"), b"k");
         assert_eq!(trim_one_newline(b"k\n\n"), b"k\n");
         assert_eq!(trim_one_newline(b"k"), b"k");
+    }
+
+    #[test]
+    fn openai_config_defaults_and_validation() {
+        let yaml = format!("{BASE_YAML}openai:\n  api_key: \"sk-test\"\n");
+        let mut cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        cfg.normalize();
+        cfg.validate().unwrap();
+        let oa = cfg.openai.as_ref().unwrap();
+        assert_eq!(oa.base_url, crate::summarizer::DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(oa.model, "gpt-6.1-terra");
+        assert_eq!(oa.reasoning_effort.as_deref(), Some("low"));
+
+        // Plaintext HTTP to non-loopback host is refused (carries API key).
+        let mut bad = cfg.clone();
+        bad.openai.as_mut().unwrap().base_url = "http://api.example.com/v1".into();
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("openai.base_url"), "{err}");
+
+        // Loopback HTTP is allowed for tests/dev.
+        let mut local = cfg.clone();
+        local.openai.as_mut().unwrap().base_url = "http://127.0.0.1:8080/v1".into();
+        local.validate().unwrap();
+
+        // Unsupported reasoning_effort is rejected.
+        let mut bad_effort = cfg.clone();
+        bad_effort.openai.as_mut().unwrap().reasoning_effort = Some("turbo".into());
+        let err = bad_effort.validate().unwrap_err().to_string();
+        assert!(err.contains("reasoning_effort"), "{err}");
+
+        // Empty reasoning_effort is valid (omits the field).
+        let mut empty_effort = cfg.clone();
+        empty_effort.openai.as_mut().unwrap().reasoning_effort = Some("".into());
+        empty_effort.validate().unwrap();
     }
 }

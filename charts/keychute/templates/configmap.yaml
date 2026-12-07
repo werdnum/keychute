@@ -142,6 +142,14 @@ data:
       token_path: /etc/keychute/pushover/token
       user_key_path: /etc/keychute/pushover/user_key
     {{- end }}
+    {{- if .Values.openai.enabled }}
+    openai:
+      base_url: {{ .Values.openai.baseURL | quote }}
+      model: {{ .Values.openai.model | quote }}
+      reasoning_effort: {{ .Values.openai.reasoningEffort | default "" | quote }}
+      # API key comes from the mounted Secret, never from this ConfigMap.
+      api_key_path: /etc/keychute/openai/api-key
+    {{- end }}
     limits:
       max_pending_per_client: {{ .Values.limits.maxPendingPerClient | int64 }}
       max_waits_per_client: {{ .Values.limits.maxWaitsPerClient | int64 }}

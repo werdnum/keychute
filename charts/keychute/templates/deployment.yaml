@@ -167,6 +167,11 @@ spec:
               mountPath: /etc/keychute/pushover
               readOnly: true
             {{- end }}
+            {{- if .Values.openai.enabled }}
+            - name: openai
+              mountPath: /etc/keychute/openai
+              readOnly: true
+            {{- end }}
             {{- if .Values.upstreamCA.secretName }}
             - name: upstream-ca
               mountPath: /etc/keychute/upstream-ca
@@ -217,6 +222,15 @@ spec:
                 path: token
               - key: user_key
                 path: user_key
+        {{- end }}
+        {{- if .Values.openai.enabled }}
+        - name: openai
+          secret:
+            secretName: {{ .Values.openai.secretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.openai.secretKey }}
+                path: api-key
         {{- end }}
         {{- if .Values.upstreamCA.secretName }}
         - name: upstream-ca

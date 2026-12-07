@@ -92,6 +92,7 @@ fn new_request(client: &str, idem_key: &str, mac: &[u8]) -> NewAccessRequest {
         constraints: serde_json::json!({ "ttl_seconds": 600, "max_uses": 1 }),
         expires_at: Utc::now() + Duration::hours(1),
         policy_not_after: None,
+        assessment_state: None,
         idem_client: client.to_owned(),
         idem_key: idem_key.to_owned(),
         idem_mac: mac.to_vec(),

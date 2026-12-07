@@ -50,6 +50,7 @@ pub enum AadContext {
     SecretVersion { secret_id: Uuid, version: i32 },
     GrantPassthrough { grant_id: Uuid },
     RequestContext { request_id: Uuid },
+    RequestAssessment { request_id: Uuid },
 }
 
 impl AadContext {
@@ -66,6 +67,9 @@ impl AadContext {
             }
             AadContext::RequestContext { request_id } => {
                 format!("keychute/v1/request-context/{request_id}").into_bytes()
+            }
+            AadContext::RequestAssessment { request_id } => {
+                format!("keychute/v1/request-assessment/{request_id}").into_bytes()
             }
         }
     }
@@ -444,6 +448,9 @@ mod tests {
             AadContext::RequestContext {
                 request_id: uuid(3),
             },
+            AadContext::RequestAssessment {
+                request_id: uuid(4),
+            },
         ];
         for aad in contexts {
             let pt = secret(b"hello keychute");
@@ -487,6 +494,7 @@ mod tests {
             },
             AadContext::GrantPassthrough { grant_id: a },
             AadContext::RequestContext { request_id: a },
+            AadContext::RequestAssessment { request_id: a },
         ];
         for aad in wrong {
             let err = ks

@@ -138,8 +138,8 @@ pub async fn insert_access_request_with_id(
         "INSERT INTO access_requests \
          (id, client_name, secret_name, mechanism, constraints, \
           context_ciphertext, context_nonce, context_wrapped_dek, context_kek_id, \
-          expires_at, policy_not_after, idem_client, idem_key, idem_mac) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+          assessment_state, expires_at, policy_not_after, idem_client, idem_key, idem_mac) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          ON CONFLICT (idem_client, idem_key) DO NOTHING \
          RETURNING *",
     )
@@ -152,6 +152,7 @@ pub async fn insert_access_request_with_id(
     .bind(context.as_ref().map(|s| s.nonce.as_slice()))
     .bind(context.as_ref().map(|s| s.wrapped_dek.as_slice()))
     .bind(context.as_ref().map(|s| s.kek_id.as_str()))
+    .bind(&req.assessment_state)
     .bind(req.expires_at)
     .bind(req.policy_not_after)
     .bind(&req.idem_client)

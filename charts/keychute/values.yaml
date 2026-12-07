@@ -226,6 +226,28 @@ pushover:
   enabled: true
   secretName: keychute-pushover
   baseURL: https://api.pushover.net
+# Optional AI permission assessments (same structured review aid as
+# sudo-service). When enabled, the server calls an OpenAI-compatible
+# chat-completions endpoint once per human-reviewed pending request for a
+# short, factual sentence and effect tags describing what pressing Approve
+# permits. Stored encrypted at rest alongside client context and shown only on
+# the OIDC-protected approval UI (never in Pushover pushes). Best-effort: a
+# model or network failure never blocks approval. Disabled by default; enabling
+# it requires an API key Secret managed out-of-band (e.g. a SealedSecret).
+openai:
+  enabled: false
+  # OpenAI-compatible API base URL (no trailing /chat/completions).
+  baseURL: https://api.openai.com/v1
+  # Model id served by baseURL.
+  model: gpt-6.1-terra
+  # Reasoning effort for reasoning-capable models ("none", "low", "medium",
+  # "high", "xhigh", "max"). Set to "" to omit the field for non-reasoning
+  # OpenAI-compatible gateways.
+  reasoningEffort: low
+  # Secret holding the API key. NOT created by this chart; mounted as a file.
+  secretName: keychute-openai
+  # Key within secretName holding the API key.
+  secretKey: api-key
 # ---------------------------------------------------------------------------
 # Internal TLS. Plaintext HTTP is not offered: static API tokens and tier-1/2
 # plaintext reads transit this connection and the cluster network is not in the
