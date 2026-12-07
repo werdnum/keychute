@@ -151,11 +151,11 @@ pub use policies::{
     count_policies, delete_policy, insert_policy, list_policies, NewPolicy, PolicyRow,
 };
 pub use requests::{
-    count_pending, count_pending_for_client, expire_stale, get_request, increment_push_attempts,
-    insert_access_request, list_notify_only_needing_push, list_pending, list_pending_needing_push,
-    mark_push_delivered, purge_request_context, record_request_assessment, resolve_approve,
-    resolve_deny, AccessRequestRow, GrantParams, InsertedRequest, NewAccessRequest,
-    PassthroughPayload,
+    count_pending, count_pending_for_client, expire_stale, fail_abandoned_assessments, get_request,
+    increment_push_attempts, insert_access_request, list_notify_only_needing_push, list_pending,
+    list_pending_needing_push, mark_push_delivered, purge_request_context,
+    record_request_assessment, resolve_approve, resolve_deny, AccessRequestRow, GrantParams,
+    InsertedRequest, NewAccessRequest, PassthroughPayload,
 };
 pub use secrets::{
     client_deposit_origin, client_deposit_origins, count_secrets, create_secret,

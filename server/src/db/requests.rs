@@ -462,6 +462,22 @@ pub async fn record_request_assessment(
     Ok(updated.rows_affected() == 1)
 }
 
+/// Mark any `assessment_state = 'pending'` rows as `'failed'` at startup.
+/// Keychute runs strictly as a single replica (`replicas: 1`, `Recreate`), so
+/// any row still `'pending'` when a fresh process boots belonged to an
+/// in-flight task dropped on shutdown and would otherwise display a perpetual
+/// "Generating..." notice on the approval page.
+pub async fn fail_abandoned_assessments(db: &PgPool) -> anyhow::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE access_requests \
+         SET assessment_state = 'failed' \
+         WHERE assessment_state = 'pending'",
+    )
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Purge encrypted context and encrypted AI assessment from requests that
 /// reached a terminal state before `cutoff` (retention decided by the sweeper).
 /// Returns rows purged. Retention is measured on the DATABASE clock

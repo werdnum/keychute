@@ -1398,7 +1398,11 @@ async fn render_request_detail(
                 }
             }
             (grant_block(mechanism, &constraints, secret_line))
-            (assessment_block(assessment.as_ref(), row.assessment_state.as_deref(), true))
+            (assessment_block(
+                assessment.as_ref(),
+                row.assessment_state.as_deref(),
+                now - row.created_at < Duration::seconds(60),
+            ))
             (context_block(context.as_ref(), mechanism))
 
             div .card {

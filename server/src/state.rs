@@ -49,6 +49,13 @@ impl AppState {
             .connect(config.database_url())
             .await?;
         sqlx::migrate!("../migrations").run(&db).await?;
+        let abandoned = crate::db::fail_abandoned_assessments(&db).await?;
+        if abandoned > 0 {
+            tracing::info!(
+                count = abandoned,
+                "marked abandoned pending AI assessments as failed on startup"
+            );
+        }
         crate::db::reconcile_clients(&db, &config.clients).await?;
         let desired = crate::db::provision::desired_secrets(&config.secrets)?;
         for (name, change) in
