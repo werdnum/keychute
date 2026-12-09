@@ -269,7 +269,11 @@ fn ui_form<T>(
         } else {
             StatusCode::BAD_REQUEST
         };
-        UiError::new(status, "malformed form submission; reload the page and retry").with_back(back)
+        UiError::new(
+            status,
+            "malformed form submission; reload the page and retry",
+        )
+        .with_back(back)
     })
 }
 
@@ -1083,10 +1087,9 @@ async fn requests_page(
 ) -> UiResult<Html<String>> {
     operator(&state, &headers).await?;
     let query = ui_query(raw_query, BACK_REQUESTS)?;
-    let view = RequestsView::parse(query.state.as_deref())
-        .map_err(|e| e.with_back(BACK_REQUESTS))?;
-    let page = parse_page(query.page.as_deref())
-        .map_err(|e| e.with_back(BACK_REQUESTS))?;
+    let view =
+        RequestsView::parse(query.state.as_deref()).map_err(|e| e.with_back(BACK_REQUESTS))?;
+    let page = parse_page(query.page.as_deref()).map_err(|e| e.with_back(BACK_REQUESTS))?;
     // Database clock: the approve/deny transitions enforce `expires_at` with
     // SQL now(), so filtering here on a skewed process clock would either
     // hide a still-approvable request ("No pending requests") or offer a form
@@ -1286,11 +1289,9 @@ async fn request_detail_page(
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
     let id = ui_path_id(raw_id, "request", BACK_REQUESTS)?;
-    let row = db::get_request(&state.db, id)
-        .await?
-        .ok_or_else(|| {
-            UiError::new(StatusCode::NOT_FOUND, "no such request").with_back(BACK_REQUESTS)
-        })?;
+    let row = db::get_request(&state.db, id).await?.ok_or_else(|| {
+        UiError::new(StatusCode::NOT_FOUND, "no such request").with_back(BACK_REQUESTS)
+    })?;
     // Database clock: this decides approval-form vs read-only resolved page
     // on `expires_at`, which the approve transition enforces with SQL now().
     let now = db::db_now(&state.db).await?;
@@ -3132,8 +3133,7 @@ async fn create_policy(
         "",
         &form.csrf_token,
     )?;
-    let policy =
-        parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
+    let policy = parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
     // The policy row and its audit row commit together: a crash between them
     // would otherwise leave an active authorization rule with no audit record.
     policy_store::insert_policy_audited(&state.db, &policy, &op.subject).await?;
@@ -3158,8 +3158,7 @@ async fn update_policy(
         "",
         &form.csrf_token,
     )?;
-    let policy =
-        parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
+    let policy = parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
     match policy_store::update_policy_audited(&state.db, id, &policy, &op.subject).await? {
         policy_store::UpdatePolicyOutcome::Updated => {
             Ok(Redirect::to("/ui/policies").into_response())
@@ -4017,7 +4016,9 @@ async fn rotate_secret(
             .secret_value
             .take()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| UiError::bad_request("secret value is required").with_back(BACK_SECRETS))?;
+            .ok_or_else(|| {
+                UiError::bad_request("secret value is required").with_back(BACK_SECRETS)
+            })?;
         let boxed: Box<[u8]> = raw.as_bytes().into();
         raw.zeroize();
         SecretBox::new(boxed)
@@ -4074,7 +4075,9 @@ async fn save_secret(
             .secret_value
             .take()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| UiError::bad_request("secret value is required").with_back(BACK_SECRETS))?;
+            .ok_or_else(|| {
+                UiError::bad_request("secret value is required").with_back(BACK_SECRETS)
+            })?;
         let boxed: Box<[u8]> = raw.as_bytes().into();
         raw.zeroize();
         SecretBox::new(boxed)
@@ -4118,8 +4121,9 @@ async fn save_secret(
         None => {
             let max_tier = match non_empty(&form.max_tier) {
                 None => Tier::Brokered,
-                Some(raw) => tier_from_str(raw)
-                    .ok_or_else(|| UiError::bad_request("invalid max_tier").with_back(BACK_SECRETS))?,
+                Some(raw) => tier_from_str(raw).ok_or_else(|| {
+                    UiError::bad_request("invalid max_tier").with_back(BACK_SECRETS)
+                })?,
             };
             let kind = non_empty(&form.injection_kind).unwrap_or("bearer");
             let (injection_kind, injection_header, injection_username) = validate_injection(
