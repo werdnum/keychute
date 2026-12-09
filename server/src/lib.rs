@@ -67,12 +67,33 @@ async fn shutdown_signal() {
     }
 }
 
+/// Build the full HTTP router combining the `/v1` JSON API and the HTML UI.
+///
+/// `/v1`, `/v1/` and `/v1/{*rest}` are explicit routes on `api::router`, so
+/// the router-level `fallback` only catches unknown non-API paths and renders
+/// a human-friendly HTML 404 page. `method_not_allowed_fallback` inspects the
+/// path so `/v1/*` keeps the marked JSON envelope while UI routes render HTML.
+pub fn app(state: state::AppState) -> axum::Router {
+    use axum::response::IntoResponse as _;
+
+    api::router(state.clone())
+        .merge(ui::router(state))
+        .fallback(ui::not_found_response)
+        .method_not_allowed_fallback(|uri: axum::http::Uri| async move {
+            if api::is_api_path(uri.path()) {
+                api::error::ApiFailure::MethodNotAllowed.into_response()
+            } else {
+                ui::method_not_allowed_response(uri).await
+            }
+        })
+}
+
 /// Run the server until shutdown.
 pub async fn run(config: config::Config) -> anyhow::Result<()> {
     let state = state::AppState::init(config)
         .await
         .context("initializing")?;
-    let app = api::router(state.clone()).merge(ui::router(state.clone()));
+    let app = app(state.clone());
 
     // Background sweeps: push outbox retry + request expiry + purge.
     let (sweeper_stop, sweeper_stopped) = tokio::sync::watch::channel(false);
