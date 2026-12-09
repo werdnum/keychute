@@ -107,8 +107,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1", any(|| async { ApiFailure::NotFound }))
         .route("/v1/", any(|| async { ApiFailure::NotFound }))
         .route("/v1/{*rest}", any(|| async { ApiFailure::NotFound }))
-        .method_not_allowed_fallback(|| async { ApiFailure::MethodNotAllowed })
         .with_state(state)
+}
+
+/// Whether `path` belongs to the machine/API surface (which answers JSON with
+/// `x-keychute-error`) rather than the human HTML UI.
+pub(crate) fn is_api_path(path: &str) -> bool {
+    path == "/v1" || path.starts_with("/v1/") || path == "/healthz" || path == "/readyz"
 }
 
 /// Build the public status shape for a request row (grant id resolved for

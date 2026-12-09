@@ -76,3 +76,58 @@ async fn landing_page_requires_operator_authn() {
     let resp = env.client("not-the-operator-token").get("/").send().await;
     assert_eq!(resp.unwrap().status(), 401);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_errors_render_html_with_links_back() {
+    let env = TestEnv::spawn(SpawnOpts::default()).await.unwrap();
+
+    // Unknown browser path -> HTML 404 with link to overview (not empty 404).
+    let resp = env.operator().get("/does-not-exist").send().await.unwrap();
+    assert_eq!(resp.status(), 404);
+    assert!(resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/html"));
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("href=\"/\""), "{body}");
+
+    // Opening a POST-only UI route with GET -> HTML 405 with back links, not API JSON.
+    let id = uuid::Uuid::new_v4();
+    let resp = env
+        .operator()
+        .get(&format!("/ui/requests/{id}/approve"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/html"));
+    assert!(resp.headers().get("x-keychute-error").is_none());
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("href=\"/ui/requests\""), "{body}");
+    assert!(body.contains("href=\"/\""), "{body}");
+
+    // Malformed UUID in UI path -> HTML 404 with back links, not Axum plain text.
+    let resp = env
+        .operator()
+        .get("/ui/requests/not-a-uuid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert!(resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/html"));
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("href=\"/ui/requests\""), "{body}");
+    assert!(body.contains("href=\"/\""), "{body}");
+}

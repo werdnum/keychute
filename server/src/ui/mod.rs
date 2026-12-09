@@ -81,9 +81,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Applied to EVERY ui response, including errors.
-async fn security_headers(req: Request, next: Next) -> Response {
-    let mut resp = next.run(req).await;
+/// Applied to EVERY ui response, including errors and router fallbacks.
+fn apply_security_headers(resp: &mut Response) {
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -94,16 +93,43 @@ async fn security_headers(req: Request, next: Next) -> Response {
              form-action 'self'",
         ),
     );
+}
+
+/// Applied to EVERY ui response, including errors.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    apply_security_headers(&mut resp);
     resp
 }
 
 // ---------------------------------------------------------------------------
 // Errors
 
+const BACK_OVERVIEW: (&str, &str) = ("/", "← Back to overview");
+const BACK_REQUESTS: (&str, &str) = ("/ui/requests", "← Back to pending requests");
+const BACK_GRANTS: (&str, &str) = ("/ui/grants", "← Back to active grants");
+const BACK_POLICIES: (&str, &str) = ("/ui/policies", "← Back to standing policies");
+const BACK_SECRETS: (&str, &str) = ("/ui/secrets", "← Back to stored secrets");
+
+fn section_back_for_path(path: &str) -> (&'static str, &'static str) {
+    if path.starts_with("/ui/requests") {
+        BACK_REQUESTS
+    } else if path.starts_with("/ui/grants") {
+        BACK_GRANTS
+    } else if path.starts_with("/ui/policies") {
+        BACK_POLICIES
+    } else if path.starts_with("/ui/secrets") {
+        BACK_SECRETS
+    } else {
+        BACK_OVERVIEW
+    }
+}
+
 #[derive(Debug)]
 struct UiError {
     status: StatusCode,
     msg: String,
+    back: (&'static str, &'static str),
 }
 
 impl UiError {
@@ -111,10 +137,15 @@ impl UiError {
         UiError {
             status,
             msg: msg.into(),
+            back: BACK_OVERVIEW,
         }
     }
     fn bad_request(msg: impl Into<String>) -> UiError {
         UiError::new(StatusCode::BAD_REQUEST, msg)
+    }
+    fn with_back(mut self, back: (&'static str, &'static str)) -> UiError {
+        self.back = back;
+        self
     }
 }
 
@@ -128,13 +159,40 @@ impl From<anyhow::Error> for UiError {
 impl IntoResponse for UiError {
     fn into_response(self) -> Response {
         let code = self.status.as_u16();
+        let (title, heading, lede) = match self.status {
+            StatusCode::NOT_FOUND => (
+                "Not found",
+                "Page not found",
+                " That page does not exist or is no longer available.",
+            ),
+            StatusCode::METHOD_NOT_ALLOWED => (
+                "Method not allowed",
+                "Page cannot be opened directly",
+                " This address only accepts form submissions from the Keychute UI.",
+            ),
+            StatusCode::UNAUTHORIZED => (
+                "Sign in required",
+                "Authentication required",
+                " Sign in before opening Keychute.",
+            ),
+            StatusCode::FORBIDDEN => (
+                "Access denied",
+                "Access denied",
+                " The action was not carried out.",
+            ),
+            _ => (
+                "Error",
+                "Something went wrong",
+                " The action was not carried out.",
+            ),
+        };
         let page = layout(
-            "Error",
+            title,
             html! {
                 div .error-shell {
-                    (page_head("Something went wrong", html! {
+                    (page_head(heading, html! {
                         span .badge .badge-danger { (code) }
-                        " The action was not carried out."
+                        (lede)
                     }))
                     div .callout .callout-danger {
                         span .callout-icon { (icons::alert_circle()) }
@@ -142,7 +200,12 @@ impl IntoResponse for UiError {
                             p { (self.msg) }
                         }
                     }
-                    p { a .btn-link href="/ui/requests" { "← Back to pending requests" } }
+                    div .foot-actions {
+                        a .btn-link href=(self.back.0) { (self.back.1) }
+                        @if self.back.0 != "/" {
+                            a .btn-link href="/" { "Go to overview" }
+                        }
+                    }
                 }
             },
         );
@@ -151,6 +214,68 @@ impl IntoResponse for UiError {
 }
 
 type UiResult<T> = Result<T, UiError>;
+
+/// Router-level 404 for unknown non-API paths so humans see a styled HTML page
+/// with a link home rather than an empty 404.
+pub(crate) async fn not_found_response(uri: axum::http::Uri) -> Response {
+    let back = section_back_for_path(uri.path());
+    let mut resp = UiError::new(StatusCode::NOT_FOUND, "There is no page at that address.")
+        .with_back(back)
+        .into_response();
+    apply_security_headers(&mut resp);
+    resp
+}
+
+/// Router-level 405 for UI paths (e.g., opening a POST-only action URL with GET)
+/// so humans see a styled HTML page with a link back rather than API JSON.
+pub(crate) async fn method_not_allowed_response(uri: axum::http::Uri) -> Response {
+    let back = section_back_for_path(uri.path());
+    let mut resp = UiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Use the Keychute UI to submit this action.",
+    )
+    .with_back(back)
+    .into_response();
+    apply_security_headers(&mut resp);
+    resp
+}
+
+fn ui_path_id(
+    raw: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    what: &str,
+    back: (&'static str, &'static str),
+) -> UiResult<Uuid> {
+    raw.map_err(|_| UiError::new(StatusCode::NOT_FOUND, format!("no such {what}")).with_back(back))?
+        .0
+        .parse::<Uuid>()
+        .map_err(|_| UiError::new(StatusCode::NOT_FOUND, format!("no such {what}")).with_back(back))
+}
+
+fn ui_query<T>(
+    raw: Result<Query<T>, axum::extract::rejection::QueryRejection>,
+    back: (&'static str, &'static str),
+) -> UiResult<T> {
+    raw.map(|Query(v)| v)
+        .map_err(|_| UiError::bad_request("invalid query parameters").with_back(back))
+}
+
+fn ui_form<T>(
+    raw: Result<Form<T>, axum::extract::rejection::FormRejection>,
+    back: (&'static str, &'static str),
+) -> UiResult<T> {
+    raw.map(|Form(v)| v).map_err(|rejection| {
+        let status = if rejection.into_response().status() == StatusCode::PAYLOAD_TOO_LARGE {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        UiError::new(
+            status,
+            "malformed form submission; reload the page and retry",
+        )
+        .with_back(back)
+    })
+}
 
 async fn operator(state: &AppState, headers: &HeaderMap) -> UiResult<Operator> {
     authenticate_human(state, headers).await.map_err(|status| {
@@ -178,10 +303,10 @@ fn check_post(
         state.config.tls.is_some(),
         headers,
     ) {
-        return Err(UiError::new(
-            StatusCode::FORBIDDEN,
-            "cross-origin request rejected",
-        ));
+        return Err(
+            UiError::new(StatusCode::FORBIDDEN, "cross-origin request rejected")
+                .with_back(section_back_for_path(route)),
+        );
     }
     if !csrf::verify_token(
         &state.keyset,
@@ -195,7 +320,8 @@ fn check_post(
         return Err(UiError::new(
             StatusCode::FORBIDDEN,
             "invalid or expired form token; reload the page and retry",
-        ));
+        )
+        .with_back(section_back_for_path(route)));
     }
     Ok(())
 }
@@ -957,11 +1083,13 @@ fn requests_tabs(active: RequestsView) -> Markup {
 async fn requests_page(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<RequestsQuery>,
+    raw_query: Result<Query<RequestsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> UiResult<Html<String>> {
     operator(&state, &headers).await?;
-    let view = RequestsView::parse(query.state.as_deref())?;
-    let page = parse_page(query.page.as_deref())?;
+    let query = ui_query(raw_query, BACK_REQUESTS)?;
+    let view =
+        RequestsView::parse(query.state.as_deref()).map_err(|e| e.with_back(BACK_REQUESTS))?;
+    let page = parse_page(query.page.as_deref()).map_err(|e| e.with_back(BACK_REQUESTS))?;
     // Database clock: the approve/deny transitions enforce `expires_at` with
     // SQL now(), so filtering here on a skewed process clock would either
     // hide a still-approvable request ("No pending requests") or offer a form
@@ -1046,7 +1174,11 @@ async fn requests_page(
                     (requests_tabs(view))
                     @if rows.is_empty() {
                         @if page > 1 {
-                            (empty_state("No more past requests on this page."))
+                            div .empty {
+                                span .empty-icon aria-hidden="true" { (icons::empty_tray()) }
+                                p { "No more past requests on this page." }
+                                p { a .btn-link href=(view.href(1)) { "← Back to page 1" } }
+                            }
                         } @else {
                             (empty_state(empty_msg))
                         }
@@ -1152,13 +1284,14 @@ const SECRET_STATE_CHANGED: &str =
 
 async fn request_detail_page(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
-    let row = db::get_request(&state.db, id)
-        .await?
-        .ok_or_else(|| UiError::new(StatusCode::NOT_FOUND, "no such request"))?;
+    let id = ui_path_id(raw_id, "request", BACK_REQUESTS)?;
+    let row = db::get_request(&state.db, id).await?.ok_or_else(|| {
+        UiError::new(StatusCode::NOT_FOUND, "no such request").with_back(BACK_REQUESTS)
+    })?;
     // Database clock: this decides approval-form vs read-only resolved page
     // on `expires_at`, which the approve transition enforces with SQL now().
     let now = db::db_now(&state.db).await?;
@@ -1766,11 +1899,13 @@ async fn evaluate_substitution(
 
 async fn approve(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(mut form): Form<ApproveForm>,
+    raw_form: Result<Form<ApproveForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "request", BACK_REQUESTS)?;
+    let mut form = ui_form(raw_form, BACK_REQUESTS)?;
     // The marker is part of the token's MAC input, so it is read before the
     // guard runs — the CSRF check stays the outermost gate, and a submission
     // that drops, edits, or swaps the marker simply fails it (403).
@@ -2114,11 +2249,13 @@ struct CsrfOnlyForm {
 
 async fn deny(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<CsrfOnlyForm>,
+    raw_form: Result<Form<CsrfOnlyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "request", BACK_REQUESTS)?;
+    let form = ui_form(raw_form, BACK_REQUESTS)?;
     check_post(
         &state,
         &headers,
@@ -2130,10 +2267,10 @@ async fn deny(
     )?;
     let denied = db::resolve_deny(&state.db, id, &op.subject, "denied by operator").await?;
     if !denied {
-        return Err(UiError::new(
-            StatusCode::CONFLICT,
-            "request is no longer pending",
-        ));
+        return Err(
+            UiError::new(StatusCode::CONFLICT, "request is no longer pending")
+                .with_back(BACK_REQUESTS),
+        );
     }
     state.resolve_notify.notify_waiters();
     Ok(Redirect::to("/ui/requests").into_response())
@@ -2199,11 +2336,13 @@ async fn grants_page(State(state): State<AppState>, headers: HeaderMap) -> UiRes
 
 async fn revoke(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<CsrfOnlyForm>,
+    raw_form: Result<Form<CsrfOnlyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "grant", BACK_GRANTS)?;
+    let form = ui_form(raw_form, BACK_GRANTS)?;
     check_post(
         &state,
         &headers,
@@ -2217,10 +2356,9 @@ async fn revoke(
     // (already revoked, or gone): say so rather than redirecting as if it
     // worked, same as the approve/deny handlers.
     if !db::revoke_grant(&state.db, id, &op.subject).await? {
-        return Err(UiError::new(
-            StatusCode::CONFLICT,
-            "grant is no longer active",
-        ));
+        return Err(
+            UiError::new(StatusCode::CONFLICT, "grant is no longer active").with_back(BACK_GRANTS),
+        );
     }
     Ok(Redirect::to("/ui/grants").into_response())
 }
@@ -2671,9 +2809,10 @@ fn policy_form(
 async fn policies_page(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(prefill): Query<PolicyPrefill>,
+    raw_prefill: Result<Query<PolicyPrefill>, axum::extract::rejection::QueryRejection>,
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
+    let prefill = ui_query(raw_prefill, BACK_POLICIES)?;
     let now = Utc::now();
     let policies = db::list_policies(&state.db).await?;
     let pickers = policy_pickers(&state).await?;
@@ -2768,19 +2907,22 @@ async fn editable_policy(state: &AppState, id: Uuid) -> UiResult<db::PolicyRow> 
         .await?
         .into_iter()
         .find(|p| p.id == id)
-        .ok_or_else(|| UiError::new(StatusCode::NOT_FOUND, "no such policy"))?;
+        .ok_or_else(|| {
+            UiError::new(StatusCode::NOT_FOUND, "no such policy").with_back(BACK_POLICIES)
+        })?;
     if policy.managed_by_config {
-        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY));
+        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY).with_back(BACK_POLICIES));
     }
     Ok(policy)
 }
 
 async fn edit_policy_page(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "policy", BACK_POLICIES)?;
     let now = Utc::now();
     let policy = editable_policy(&state, id).await?;
     let pickers = policy_pickers(&state).await?;
@@ -2978,9 +3120,10 @@ fn parse_policy_form(form: &PolicyForm, created_by: &str) -> UiResult<db::NewPol
 async fn create_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<PolicyForm>,
+    raw_form: Result<Form<PolicyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let form = ui_form(raw_form, BACK_POLICIES)?;
     check_post(
         &state,
         &headers,
@@ -2990,7 +3133,7 @@ async fn create_policy(
         "",
         &form.csrf_token,
     )?;
-    let policy = parse_policy_form(&form, &op.subject)?;
+    let policy = parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
     // The policy row and its audit row commit together: a crash between them
     // would otherwise leave an active authorization rule with no audit record.
     policy_store::insert_policy_audited(&state.db, &policy, &op.subject).await?;
@@ -2999,11 +3142,13 @@ async fn create_policy(
 
 async fn update_policy(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<PolicyForm>,
+    raw_form: Result<Form<PolicyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "policy", BACK_POLICIES)?;
+    let form = ui_form(raw_form, BACK_POLICIES)?;
     check_post(
         &state,
         &headers,
@@ -3013,28 +3158,31 @@ async fn update_policy(
         "",
         &form.csrf_token,
     )?;
-    let policy = parse_policy_form(&form, &op.subject)?;
+    let policy = parse_policy_form(&form, &op.subject).map_err(|e| e.with_back(BACK_POLICIES))?;
     match policy_store::update_policy_audited(&state.db, id, &policy, &op.subject).await? {
         policy_store::UpdatePolicyOutcome::Updated => {
             Ok(Redirect::to("/ui/policies").into_response())
         }
         policy_store::UpdatePolicyOutcome::Managed => {
-            Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY))
+            Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY).with_back(BACK_POLICIES))
         }
         policy_store::UpdatePolicyOutcome::NotFound => Err(UiError::new(
             StatusCode::CONFLICT,
             "policy no longer exists",
-        )),
+        )
+        .with_back(BACK_POLICIES)),
     }
 }
 
 async fn delete_policy(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<CsrfOnlyForm>,
+    raw_form: Result<Form<CsrfOnlyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "policy", BACK_POLICIES)?;
+    let form = ui_form(raw_form, BACK_POLICIES)?;
     check_post(
         &state,
         &headers,
@@ -3049,16 +3197,15 @@ async fn delete_policy(
         .iter()
         .any(|p| p.id == id && p.managed_by_config)
     {
-        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY));
+        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_POLICY).with_back(BACK_POLICIES));
     }
     // Deletion and its audit row commit together (same reasoning as creation).
     // No matching row means nothing was deleted and nothing audited — report
     // the conflict instead of a silent no-op redirect.
     if !policy_store::delete_policy_audited(&state.db, id, &op.subject).await? {
-        return Err(UiError::new(
-            StatusCode::CONFLICT,
-            "policy no longer exists",
-        ));
+        return Err(
+            UiError::new(StatusCode::CONFLICT, "policy no longer exists").with_back(BACK_POLICIES),
+        );
     }
     Ok(Redirect::to("/ui/policies").into_response())
 }
@@ -3302,11 +3449,13 @@ fn policies_selecting_secret<'a>(
 /// sends the operator back to look rather than destroying bytes they never saw.
 async fn delete_secret_page(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<CsrfOnlyForm>,
+    raw_form: Result<Form<CsrfOnlyForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "secret", BACK_SECRETS)?;
+    let form = ui_form(raw_form, BACK_SECRETS)?;
     check_post(
         &state,
         &headers,
@@ -3320,9 +3469,11 @@ async fn delete_secret_page(
         .await?
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or_else(|| UiError::new(StatusCode::NOT_FOUND, "no such secret"))?;
+        .ok_or_else(|| {
+            UiError::new(StatusCode::NOT_FOUND, "no such secret").with_back(BACK_SECRETS)
+        })?;
     if secret.managed_by_config {
-        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET));
+        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET).with_back(BACK_SECRETS));
     }
     let now = Utc::now();
     let tags = db::get_tags_for_secret(&state.db, secret.id).await?;
@@ -3520,11 +3671,13 @@ struct DeleteSecretForm {
 /// POST /ui/secrets/{id}/deleted — carry out a confirmed deletion.
 async fn delete_secret(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<DeleteSecretForm>,
+    raw_form: Result<Form<DeleteSecretForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "secret", BACK_SECRETS)?;
+    let form = ui_form(raw_form, BACK_SECRETS)?;
     // The version is part of the token's binding: only the confirmation page
     // that actually described those versions can produce a token that verifies
     // here.
@@ -3540,13 +3693,13 @@ async fn delete_secret(
     let current_version: i32 = form
         .current_version
         .parse()
-        .map_err(|_| UiError::bad_request("invalid version"))?;
+        .map_err(|_| UiError::bad_request("invalid version").with_back(BACK_SECRETS))?;
     if db::list_secrets(&state.db)
         .await?
         .iter()
         .any(|s| s.id == id && s.managed_by_config)
     {
-        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET));
+        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET).with_back(BACK_SECRETS));
     }
     // Gone or rotated since the confirmation page rendered: nothing was
     // written and nothing audited, so say so rather than redirecting as if
@@ -3556,7 +3709,8 @@ async fn delete_secret(
             StatusCode::CONFLICT,
             "that secret no longer exists, or has been rotated since you opened the \
              confirmation — open it again to delete the current value",
-        )),
+        )
+        .with_back(BACK_SECRETS)),
         db::ui_ext::DeleteSecretOutcome::Deleted { .. } => {
             Ok(Redirect::to("/ui/secrets").into_response())
         }
@@ -3569,9 +3723,11 @@ async fn editable_secret(state: &AppState, id: Uuid) -> UiResult<db::SecretRow> 
         .await?
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or_else(|| UiError::new(StatusCode::NOT_FOUND, "no such secret"))?;
+        .ok_or_else(|| {
+            UiError::new(StatusCode::NOT_FOUND, "no such secret").with_back(BACK_SECRETS)
+        })?;
     if secret.managed_by_config {
-        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET));
+        return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET).with_back(BACK_SECRETS));
     }
     Ok(secret)
 }
@@ -3612,10 +3768,11 @@ fn parse_tags_field(raw: &str) -> UiResult<Vec<String>> {
 
 async fn edit_secret_page(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
 ) -> UiResult<Html<String>> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "secret", BACK_SECRETS)?;
     let now = Utc::now();
     let secret = editable_secret(&state, id).await?;
     let tags = db::get_tags_for_secret(&state.db, id).await?;
@@ -3770,11 +3927,13 @@ struct SecretSettingsForm {
 
 async fn update_secret(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(form): Form<SecretSettingsForm>,
+    raw_form: Result<Form<SecretSettingsForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "secret", BACK_SECRETS)?;
+    let form = ui_form(raw_form, BACK_SECRETS)?;
     check_post(
         &state,
         &headers,
@@ -3785,12 +3944,13 @@ async fn update_secret(
         &form.csrf_token,
     )?;
     let max_tier = tier_from_str(form.max_tier.trim())
-        .ok_or_else(|| UiError::bad_request("invalid max_tier"))?;
+        .ok_or_else(|| UiError::bad_request("invalid max_tier").with_back(BACK_SECRETS))?;
     let (injection_kind, injection_header, injection_username) = validate_injection(
         form.injection_kind.trim(),
         non_empty(&form.injection_header),
         non_empty(&form.injection_scope),
-    )?;
+    )
+    .map_err(|e| e.with_back(BACK_SECRETS))?;
     let settings = db::ui_ext::SecretSettings {
         description: form.description.as_deref().unwrap_or("").trim().to_owned(),
         max_tier: max_tier.as_int(),
@@ -3798,17 +3958,19 @@ async fn update_secret(
         injection_header,
         injection_username,
         enabled: form.enabled.is_some(),
-        tags: parse_tags_field(form.tags.as_deref().unwrap_or(""))?,
+        tags: parse_tags_field(form.tags.as_deref().unwrap_or(""))
+            .map_err(|e| e.with_back(BACK_SECRETS))?,
     };
     match db::ui_ext::update_secret_settings_audited(&state.db, id, &settings, &op.subject).await? {
         db::ui_ext::UpdateSecretOutcome::Updated => Ok(Redirect::to("/ui/secrets").into_response()),
         db::ui_ext::UpdateSecretOutcome::Managed => {
-            Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET))
+            Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET).with_back(BACK_SECRETS))
         }
         db::ui_ext::UpdateSecretOutcome::NotFound => Err(UiError::new(
             StatusCode::CONFLICT,
             "that secret was deleted while you were editing it",
-        )),
+        )
+        .with_back(BACK_SECRETS)),
     }
 }
 
@@ -3833,11 +3995,13 @@ impl Drop for RotateForm {
 /// silent re-create under default settings.
 async fn rotate_secret(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    raw_id: Result<Path<String>, axum::extract::rejection::PathRejection>,
     headers: HeaderMap,
-    Form(mut form): Form<RotateForm>,
+    raw_form: Result<Form<RotateForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let id = ui_path_id(raw_id, "secret", BACK_SECRETS)?;
+    let mut form = ui_form(raw_form, BACK_SECRETS)?;
     check_post(
         &state,
         &headers,
@@ -3852,7 +4016,9 @@ async fn rotate_secret(
             .secret_value
             .take()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| UiError::bad_request("secret value is required"))?;
+            .ok_or_else(|| {
+                UiError::bad_request("secret value is required").with_back(BACK_SECRETS)
+            })?;
         let boxed: Box<[u8]> = raw.as_bytes().into();
         raw.zeroize();
         SecretBox::new(boxed)
@@ -3878,7 +4044,8 @@ async fn rotate_secret(
         return Err(UiError::new(
             StatusCode::CONFLICT,
             "that secret was deleted while you were editing it; nothing was stored",
-        ));
+        )
+        .with_back(BACK_SECRETS));
     }
     Ok(Redirect::to("/ui/secrets").into_response())
 }
@@ -3886,9 +4053,10 @@ async fn rotate_secret(
 async fn save_secret(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(mut form): Form<SecretForm>,
+    raw_form: Result<Form<SecretForm>, axum::extract::rejection::FormRejection>,
 ) -> UiResult<Response> {
     let op = operator(&state, &headers).await?;
+    let mut form = ui_form(raw_form, BACK_SECRETS)?;
     check_post(
         &state,
         &headers,
@@ -3900,14 +4068,16 @@ async fn save_secret(
     )?;
     let name = form.name.trim().to_owned();
     if name.is_empty() {
-        return Err(UiError::bad_request("secret name is required"));
+        return Err(UiError::bad_request("secret name is required").with_back(BACK_SECRETS));
     }
     let value = {
         let mut raw = form
             .secret_value
             .take()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| UiError::bad_request("secret value is required"))?;
+            .ok_or_else(|| {
+                UiError::bad_request("secret value is required").with_back(BACK_SECRETS)
+            })?;
         let boxed: Box<[u8]> = raw.as_bytes().into();
         raw.zeroize();
         SecretBox::new(boxed)
@@ -3915,7 +4085,7 @@ async fn save_secret(
 
     match db::get_secret_by_name(&state.db, &name).await? {
         Some(existing) if existing.managed_by_config => {
-            return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET));
+            return Err(UiError::new(StatusCode::CONFLICT, MANAGED_SECRET).with_back(BACK_SECRETS));
         }
         Some(existing) => {
             // Rotation: append a new version; metadata unchanged.
@@ -3944,22 +4114,24 @@ async fn save_secret(
                     StatusCode::CONFLICT,
                     "that secret was deleted while you were editing it. \
                      Reload the page: submitting again would CREATE it, not rotate it.",
-                ));
+                )
+                .with_back(BACK_SECRETS));
             }
         }
         None => {
             let max_tier = match non_empty(&form.max_tier) {
                 None => Tier::Brokered,
-                Some(raw) => {
-                    tier_from_str(raw).ok_or_else(|| UiError::bad_request("invalid max_tier"))?
-                }
+                Some(raw) => tier_from_str(raw).ok_or_else(|| {
+                    UiError::bad_request("invalid max_tier").with_back(BACK_SECRETS)
+                })?,
             };
             let kind = non_empty(&form.injection_kind).unwrap_or("bearer");
             let (injection_kind, injection_header, injection_username) = validate_injection(
                 kind,
                 non_empty(&form.injection_header),
                 non_empty(&form.injection_scope),
-            )?;
+            )
+            .map_err(|e| e.with_back(BACK_SECRETS))?;
             let secret_id = Uuid::new_v4();
             let keyset = &state.keyset;
             let created = db::ui_ext::create_secret_with_version(
@@ -3996,7 +4168,8 @@ async fn save_secret(
                     StatusCode::CONFLICT,
                     "a secret with that name was just created by someone else. \
                      Reload the page: submitting again would ROTATE it, not create it.",
-                ));
+                )
+                .with_back(BACK_SECRETS));
             }
         }
     }
@@ -4604,5 +4777,59 @@ mod tests {
             .into_string()
             .is_empty());
         assert!(assessment_block(None, None, true).into_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ui_fallbacks_render_html_with_home_link_and_security_headers() {
+        use axum::body::to_bytes;
+
+        let resp_404 = not_found_response("/ui/secrets/missing/extra".parse().unwrap()).await;
+        assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+        assert!(resp_404
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/html"));
+        assert_eq!(
+            resp_404.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        let body_404 = String::from_utf8(
+            to_bytes(resp_404.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body_404.contains("href=\"/ui/secrets\""));
+        assert!(body_404.contains("href=\"/\""));
+
+        let resp_405 = method_not_allowed_response(
+            "/ui/requests/00000000-0000-0000-0000-000000000000/approve"
+                .parse()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(resp_405
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/html"));
+        assert_eq!(
+            resp_405.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        let body_405 = String::from_utf8(
+            to_bytes(resp_405.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body_405.contains("href=\"/ui/requests\""));
+        assert!(body_405.contains("href=\"/\""));
     }
 }
