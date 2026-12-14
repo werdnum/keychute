@@ -39,7 +39,7 @@ image:
   # keeps the chart out of the `digest: ""` state in git, and it is the digest
   # the k8s-agent image in kube-config lifts the client CLI out of, so server
   # and CLI ship as a matched pair.
-  digest: "sha256:0c23f06ce013b8d84447488edc9262951d0dc177cfe65666f42788dd4650e025"
+  digest: "sha256:3140238cfc58297a72d95b52162cb2461eeabb7d2d3c72517a90a231ab90addc"
   tag: "latest"
   pullPolicy: IfNotPresent
 # imagePullSecrets are mirrored into the namespace out-of-band (e.g. by the
