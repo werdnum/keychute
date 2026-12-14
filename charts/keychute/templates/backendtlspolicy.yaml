@@ -7,7 +7,7 @@
 # live here in the keychute namespace beside the Service — not in the gateway
 # namespace. The CA bundle ConfigMap is fanned out with the reflector pattern
 # and is not created by this chart.
-apiVersion: gateway.networking.k8s.io/v1alpha3
+apiVersion: gateway.networking.k8s.io/v1
 kind: BackendTLSPolicy
 metadata:
   name: {{ include "keychute.fullname" . }}-backend-tls
